@@ -35,8 +35,9 @@ def esperar(cond, seg=5):
 
 def novo_motor(tmp_path, monkeypatch, baixar):
     monkeypatch.setattr(painel_motor, 'links_video_novos', lambda s, p, h: [f'https://novo/{h}.m3u8'])
-    monkeypatch.setattr(painel_motor, 'baixar_materiais_da_aula', lambda *a, **k: False)
+    monkeypatch.setattr(painel_motor, 'baixar_materiais_da_aula', lambda *a, **k: (False, 0))
     monkeypatch.setattr(painel_motor, 'anexos_pela_api', lambda *a, **k: [])
+    monkeypatch.setattr(painel_motor, 'tem_internet', lambda: True)
     m = Motor(raiz=str(tmp_path / 'Cursos'), baixar_video=baixar,
               config_path=str(tmp_path / 'cfg.json'), relogio_segundos=None)
     m.config['auto']['ativo'] = False  # modo Leve fixo (1 trabalhador), independente da hora do teste
@@ -137,7 +138,7 @@ def test_carregar_ultimo(tmp_path, monkeypatch):
 def test_pausar_durante_materiais_nao_inicia_video(tmp_path, monkeypatch):
     chamadas = []
     m = novo_motor(tmp_path, monkeypatch, lambda *a: chamadas.append(a) or (True, 'OK'))
-    monkeypatch.setattr(painel_motor, 'baixar_materiais_da_aula', lambda *a, **k: time.sleep(0.5))
+    monkeypatch.setattr(painel_motor, 'baixar_materiais_da_aula', lambda *a, **k: (time.sleep(0.5), 0))
     m.carregar_curso(curso())
     m.rodar()
     time.sleep(0.1)
@@ -153,7 +154,7 @@ def test_troca_de_modo_nao_baixa_a_mesma_aula_duas_vezes(tmp_path, monkeypatch):
     saidas = []
     m = novo_motor(tmp_path, monkeypatch, None)
     m.baixar_video = lambda url, saida, modo, p: (saidas.append(saida), grava(saida), (True, 'OK'))[2]
-    monkeypatch.setattr(painel_motor, 'baixar_materiais_da_aula', lambda *a, **k: time.sleep(0.3))
+    monkeypatch.setattr(painel_motor, 'baixar_materiais_da_aula', lambda *a, **k: (time.sleep(0.3), 0))
     m.carregar_curso(curso())
     m.rodar()
     time.sleep(0.1)
@@ -249,7 +250,10 @@ def test_definir_modos(tmp_path, monkeypatch):
 
 def test_abrir_pasta_e_video(tmp_path, monkeypatch):
     abertos = []
-    monkeypatch.setattr(painel_motor.os, 'startfile', lambda p: abertos.append(p), raising=False)
+    if os.name == 'nt':
+        monkeypatch.setattr(painel_motor.os, 'startfile', lambda p: abertos.append(p))
+    else:
+        monkeypatch.setattr(painel_motor.subprocess, 'Popen', lambda cmd: abertos.append(cmd[1]))
     m = novo_motor(tmp_path, monkeypatch, lambda *a: (True, 'OK'))
     m.carregar_curso(curso())
     pasta = m.aulas[0]['pasta']; os.makedirs(pasta); grava(os.path.join(pasta, 'A0.mp4'))
@@ -594,7 +598,7 @@ def test_trabalhador_antigo_continua_com_a_pasta_e_o_login_do_curso_dele(tmp_pat
         return ''
     monkeypatch.setattr(painel_motor, 'descricao_pela_api', descricao)
     monkeypatch.setattr(painel_motor, 'baixar_materiais_da_aula',
-                        lambda pasta, lesson, session, base: usados.append((base, session.headers.get('authorization'))))
+                        lambda pasta, lesson, session, base: (usados.append((base, session.headers.get('authorization'))), 0))
     m.rodar()
     assert entrou.wait(5)
     base_b, login_b = m.base, m.session.headers['authorization']
@@ -607,3 +611,215 @@ def test_trabalhador_antigo_continua_com_a_pasta_e_o_login_do_curso_dele(tmp_pat
     base_a, login_a = m.base, m.session.headers['authorization']
     assert (base_b, login_b) in usados and set(usados) <= {(base_b, login_b), (base_a, login_a)}
     m.pausar()
+
+
+def token_da_conta(exp, conta):
+    meio = base64.urlsafe_b64encode(json.dumps({'exp': exp, 'sub': conta}).encode()).decode().rstrip('=')
+    return f'h.{meio}.s'
+
+
+def curso_nome(nome, produto='1', **extra):
+    c = dict(curso(), courseName=nome, **extra)
+    for aula in c['modules'][0]['lessons']:
+        aula['url'] = f'https://hotmart.com/club/x/products/{produto}/content/h'
+    return c
+
+
+def motor_com_freio(tmp_path, monkeypatch):
+    """Motor em que os vídeos só terminam depois de solta.set()."""
+    solta = threading.Event()
+
+    def baixar(url, saida, modo, p):
+        while not solta.wait(0.01):
+            if m._parar.is_set():
+                return False, 'pausado'
+        grava(saida)
+        return True, 'OK'
+    m = novo_motor(tmp_path, monkeypatch, baixar)
+    return m, solta
+
+
+def test_fila_de_cursos_emenda_um_no_outro(tmp_path, monkeypatch):
+    m, solta = motor_com_freio(tmp_path, monkeypatch)
+    m.carregar_curso(curso_nome('A'))
+    m.rodar()
+    # curso novo chegando pela extensão não interrompe o que está baixando
+    assert m.carregar_curso(curso_nome('B', '2')) == {'ok': True, 'na_fila': True}
+    assert m.carregar_curso(curso_nome('C', '3'))['na_fila'] and m.enfileirar('B')
+    assert m.enfileirar('A') is False  # o atual não entra na fila
+    e = m.estado()
+    assert e['pasta_curso'] == 'A' and e['rodando'] and e['fila'] == ['B', 'C']
+    assert Motor(raiz=m.raiz, config_path=m.config_path, relogio_segundos=None).config['fila'] == ['B', 'C']  # sobrevive a reinício
+    m.tirar_da_fila('B')
+    m.enfileirar('B')
+    os.remove(os.path.join(m.raiz, 'C', 'curso.json'))  # curso apagado não trava a fila
+    solta.set()
+    assert esperar(lambda: m.estado()['pasta_curso'] == 'B' and not m.estado()['rodando'] and not m.config['continuar'])
+    assert m.estado()['contagem']['baixada'] == 3 and m.config['fila'] == []
+    assert all(c['feitas'] == 3 for c in m.cursos())
+
+
+def test_reabrir_o_painel_continua_so_se_nao_foi_pausado(tmp_path, monkeypatch):
+    m, _ = motor_com_freio(tmp_path, monkeypatch)
+    m.carregar_curso(curso_nome('A'))
+    assert m.config['continuar'] is False
+    m.rodar()
+    ler = lambda: json.load(open(m.config_path, encoding='utf-8'))['continuar']
+    assert ler() is True  # desligar o computador agora: ao abrir, continua
+    m.parar()
+    assert ler() is False
+
+
+def test_sem_internet_espera_em_vez_de_marcar_falha(tmp_path, monkeypatch):
+    rede = {'ok': False}
+    m = novo_motor(tmp_path, monkeypatch, lambda u, saida, modo, p: (grava(saida), (True, 'OK'))[1] if rede['ok'] else (False, 'caiu'))
+    monkeypatch.setattr(painel_motor, 'tem_internet', lambda: rede['ok'])
+    monkeypatch.setattr(painel_motor._Rodada, '__init__', lambda self, *a, _i=painel_motor._Rodada.__init__: (
+        _i(self, *a), setattr(self, 'parar', RapidoEvento()))[0])
+    m.carregar_curso(curso())
+    m.rodar()
+    assert esperar(lambda: m.estado()['sem_internet'])
+    assert m.estado()['contagem']['falhou'] == 0
+    rede['ok'] = True
+    assert esperar(lambda: m.estado()['contagem']['baixada'] == 3)
+    assert not m.estado()['sem_internet']
+
+
+class RapidoEvento(threading.Event().__class__):
+    def wait(self, timeout=None):
+        return super().wait(min(timeout or 0.01, 0.01))
+
+
+def test_material_que_falha_nao_passa_por_baixado(tmp_path, monkeypatch):
+    m = novo_motor(tmp_path, monkeypatch, lambda u, saida, modo, p: (grava(saida), (True, 'OK'))[1])
+    monkeypatch.setattr(painel_motor, 'baixar_materiais_da_aula', lambda *a, **k: (False, 1))
+    c = curso()
+    c['modules'][0]['lessons'][2].update(noVideo=True, m3u8Url='')
+    m.carregar_curso(c)
+    m.rodar()
+    assert esperar(lambda: m.estado()['contagem']['falhou'] == 3)
+    assert m.estado()['aulas'][0]['motivo'] == '1 material não baixou'
+    m.carregar_ultimo()  # reabrir o painel não esquece
+    assert m.estado()['contagem']['falta'] == 3
+    monkeypatch.setattr(painel_motor, 'baixar_materiais_da_aula', lambda *a, **k: (True, 0))
+    m.rodar()
+    assert esperar(lambda: m.estado()['contagem']['baixada'] == 3)
+    m.carregar_ultimo()
+    assert m.estado()['contagem']['baixada'] == 3
+
+
+def test_api_de_anexos_fora_do_ar_e_falha(tmp_path, monkeypatch):
+    m = novo_motor(tmp_path, monkeypatch, lambda u, saida, modo, p: (grava(saida), (True, 'OK'))[1])
+    monkeypatch.setattr(painel_motor, 'anexos_pela_api', lambda *a: None)
+    m.carregar_curso(curso())
+    m.rodar()
+    assert esperar(lambda: m.estado()['contagem']['falhou'] == 3)
+
+
+def test_continuar_tenta_as_falhas_quando_so_sobraram_elas(tmp_path, monkeypatch):
+    ok = {'v': False}
+    m = novo_motor(tmp_path, monkeypatch, lambda u, saida, modo, p: (grava(saida), (True, 'OK'))[1] if ok['v'] else (False, 'erro'))
+    m.carregar_curso(curso())
+    m.rodar()
+    assert esperar(lambda: m.estado()['contagem']['falhou'] == 3 and not m.rodando)
+    ok['v'] = True
+    m.rodar()
+    assert esperar(lambda: m.estado()['contagem']['baixada'] == 3)
+
+
+def test_dois_cursos_do_mesmo_clube_nao_se_misturam(tmp_path, monkeypatch):
+    m = novo_motor(tmp_path, monkeypatch, lambda *a: (True, 'OK'))
+    m.carregar_curso(curso_nome('clube', '10'))
+    m.carregar_curso(curso_nome('clube', '20'))
+    m.carregar_curso(curso_nome('clube', '10'))
+    assert sorted(c['pasta'] for c in m.cursos()) == ['clube', 'clube 20']
+    shutil_rmtree(os.path.join(m.raiz, 'clube'))  # apagar o primeiro não muda a pasta do segundo
+    m.carregar_curso(curso_nome('clube', '20'))
+    assert m.estado()['pasta_curso'] == 'clube 20'
+
+
+def shutil_rmtree(caminho):
+    import shutil
+    shutil.rmtree(caminho)
+
+
+def test_login_novo_acompanha_a_troca_de_curso(tmp_path, monkeypatch):
+    agora = time.time()
+    m = novo_motor(tmp_path, monkeypatch, lambda *a: (True, 'OK'))
+    vencido, novo = token_da_conta(agora - 10, 'eu'), token_da_conta(agora + 3600, 'eu')
+    m.carregar_curso(curso_nome('Outro dono', '3', token=token_da_conta(agora - 10, 'alguem')))
+    m.carregar_curso(curso_nome('B', '2', token=vencido))
+    m.carregar_curso(curso_nome('A', '1', token=vencido))
+    assert m.atualizar_login(token_da_conta(agora + 9999, 'alguem')) is False  # login de outra conta não serve
+    assert m.atualizar_login(novo) is True
+    m.baixar_curso('B')
+    assert m.data['token'] == novo and not m.token_vencido
+    assert esperar(lambda: not m.rodando)
+    m.baixar_curso('Outro dono')
+    assert m.data['token'] != novo and m.token_vencido
+
+
+def test_reenviar_curso_depois_do_login_vencer_retoma(tmp_path, monkeypatch):
+    monkeypatch.setattr(painel_motor, 'notificar', lambda *a: None)
+    m = novo_motor(tmp_path, monkeypatch, lambda u, saida, modo, p: (grava(saida), (True, 'OK'))[1])
+    m.carregar_curso(curso(time.time() - 10))
+    m.rodar()
+    assert m.token_vencido and not m.rodando
+    m.carregar_curso(curso())
+    assert esperar(lambda: m.estado()['contagem']['baixada'] == 3)
+
+
+def test_hotmart_recusou_o_login_para_sem_marcar_falhas(tmp_path, monkeypatch):
+    avisos = []
+    monkeypatch.setattr(painel_motor, 'notificar', lambda t, x: avisos.append(t))
+    m = novo_motor(tmp_path, monkeypatch, lambda *a: (True, 'OK'))
+
+    def recusa(*a):
+        raise painel_motor.LoginRecusado()
+    monkeypatch.setattr(painel_motor, 'links_video_novos', recusa)
+    monkeypatch.setattr(painel_motor, 'curso_pela_api', lambda *a: None)
+    m.carregar_curso(curso())
+    m.rodar()
+    assert esperar(lambda: m.token_vencido and not m.rodando)
+    assert m.estado()['contagem']['falhou'] == 0 and avisos == ['Login da Hotmart vencido']
+
+
+def test_curso_json_quebrado_nao_impede_o_painel_de_abrir(tmp_path, monkeypatch):
+    m = novo_motor(tmp_path, monkeypatch, lambda *a: (True, 'OK'))
+    m.carregar_curso(curso())
+    for conteudo in ('{"modules": [', '[]', '{"modules": [1]}'):
+        open(m.config['ultimo_curso'], 'w').write(conteudo)
+        outro = Motor(raiz=m.raiz, config_path=m.config_path, relogio_segundos=None)
+        assert outro.carregar_ultimo() is False and outro.estado()['curso'] is None
+
+
+def test_gravar_json_espera_quem_esta_lendo(tmp_path):
+    alvo = tmp_path / 'c.json'
+    alvo.write_text('{"velho": 1}')
+    leitor = open(alvo)
+    threading.Timer(0.2, leitor.close).start()
+    painel_motor._gravar_json(str(alvo), {'novo': 1})
+    assert json.loads(alvo.read_text()) == {'novo': 1} and os.listdir(tmp_path) == ['c.json']
+
+
+def test_erro_inesperado_falha_a_aula_e_segue(tmp_path, monkeypatch):
+    def baixar(url, saida, modo, p):
+        if 'A0' in saida:
+            raise OSError('disco cheio')
+        grava(saida)
+        return True, 'OK'
+    m = novo_motor(tmp_path, monkeypatch, baixar)
+    m.carregar_curso(curso())
+    m.rodar()
+    assert esperar(lambda: m.estado()['contagem'] == {'baixada': 2, 'baixando': 0, 'falhou': 1, 'falta': 0})
+
+
+def test_pausar_mata_o_ytdlp_de_verdade(tmp_path, monkeypatch):
+    m = novo_motor(tmp_path, monkeypatch, None)
+    monkeypatch.setattr(painel_motor, 'comando_ytdlp', lambda *a: [sys.executable, '-c', 'import time; print("oi", flush=True); time.sleep(60)'])
+    m.carregar_curso(curso())
+    m.rodar()
+    assert esperar(lambda: len(m._processos) == 1)
+    p = next(iter(m._processos))
+    m.parar()
+    assert esperar(lambda: p.poll() is not None) and m.estado()['contagem']['falta'] == 3

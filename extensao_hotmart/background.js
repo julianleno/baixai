@@ -32,8 +32,8 @@ chrome.webRequest.onBeforeRequest.addListener(
                             (url.includes(".zip") && !url.includes("manifest"));
 
     if (isAttachmentUrl && !url.includes(".m3u8")) {
-      chrome.storage.local.get(["activeLessonHash", "courseStructure"], (result) => {
-        if (result.activeLessonHash && result.courseStructure && Array.isArray(result.courseStructure.modules)) {
+      chrome.storage.local.get(["isCapturing", "activeLessonHash", "courseStructure"], (result) => {
+        if (result.isCapturing && result.activeLessonHash && result.courseStructure && Array.isArray(result.courseStructure.modules)) {
           let updated = false;
           for (const mod of result.courseStructure.modules) {
             for (const lesson of mod.lessons || []) {
@@ -77,6 +77,7 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
     chrome.storage.local.get(
       ["isCapturing", "token", "subdomain", "subdomainsList", "m3u8Url", "activeLessonHash", "courseStructure"],
       (result) => {
+        if (!result.isCapturing) return; // captura desligada no popup: nem vídeo, nem login
         const updateData = {};
         const url = details.url || "";
 
@@ -93,7 +94,6 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
           if (result.courseStructure && Array.isArray(result.courseStructure.modules)) {
             const mediaMatch = url.match(/\/video\/([a-zA-Z0-9_-]+)\//);
             const mediaCode = mediaMatch ? mediaMatch[1] : null;
-            let matched = false;
 
             for (const mod of result.courseStructure.modules) {
               for (const lesson of mod.lessons || []) {
@@ -104,24 +104,9 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
                   // Só substitui se a URL anterior era vazia ou de legenda
                   if (!lesson.m3u8Url || lesson.m3u8Url.includes("textstream") || url.includes("master")) {
                     lesson.m3u8Url = url;
-                    matched = true;
                     console.log(`[Hotmart Grabber] Vídeo master vinculado à aula: ${lesson.title}`);
                   }
                 }
-              }
-            }
-
-            // Se nenhuma aula estava ativa, vincula à primeira sem m3u8 válido
-            if (!matched && result.activeLessonHash) {
-              for (const mod of result.courseStructure.modules) {
-                for (const lesson of mod.lessons || []) {
-                  if (!lesson.m3u8Url || lesson.m3u8Url.includes("textstream")) {
-                    lesson.m3u8Url = url;
-                    matched = true;
-                    break;
-                  }
-                }
-                if (matched) break;
               }
             }
 
@@ -140,6 +125,7 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
               } else if (header.value.length > 30) {
                 detectedToken = header.value.trim();
               }
+              if (detectedToken) enviarLogin(detectedToken);
               if (detectedToken && detectedToken !== result.token) {
                 updateData.token = detectedToken;
                 updateData.lastUpdated = new Date().toLocaleString("pt-BR");
@@ -261,23 +247,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "CLEAR_DATA") {
-    chrome.storage.local.clear(() => {
-      chrome.storage.local.set({ isCapturing: false, activeLessonHash: null }, () => {
-        updateBadge(false, false, 0);
-        sendResponse({ success: true });
+    // Mantém a captura como estava: desligá-la aqui deixaria a extensão sem ver o próximo login
+    chrome.storage.local.get(["isCapturing"], ({ isCapturing }) => {
+      chrome.storage.local.clear(() => {
+        chrome.storage.local.set({ isCapturing: !!isCapturing, activeLessonHash: null }, () => {
+          updateBadge(!!isCapturing, false, 0);
+          sendResponse({ success: true });
+        });
       });
     });
     return true;
   }
 });
 
-// Baixai: todo login novo vai para o painel. O painel só aceita se for mais novo que o atual
-// e, se o download tinha parado por login vencido, continua sozinho.
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== "local" || !changes.token || !changes.token.newValue) return;
+// Baixai: o login visto na página vai para o painel. O painel só aceita se for mais novo que o atual
+// e, se o download tinha parado por login vencido, continua sozinho. Repete a cada minuto de uso, e não só
+// quando o login muda: o painel podia estar desligado quando o login novo apareceu.
+let loginEnviado = "", loginEnviadoEm = 0;
+function enviarLogin(token) {
+  if (token === loginEnviado && Date.now() - loginEnviadoEm < 60000) return;
+  loginEnviado = token;
+  loginEnviadoEm = Date.now();
   fetch("http://127.0.0.1:8765/login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ token: changes.token.newValue })
-  }).catch(() => {}); // painel desligado: tudo bem, o curso enviado depois já leva o login
-});
+    body: JSON.stringify({ token })
+  }).catch(() => {}); // painel desligado: a próxima tentativa ou o curso enviado depois levam o login
+}

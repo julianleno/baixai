@@ -72,7 +72,7 @@ def test_anexos_pela_api_pede_link_sem_cabecalho_club():
 
 
 def test_anexos_pela_api_sem_resposta():
-    assert hotmark.anexos_pela_api(SessaoFalsa({}), '123', 'h1') == []
+    assert hotmark.anexos_pela_api(SessaoFalsa({}), '123', 'h1') is None  # falha não pode parecer "aula sem anexos"
 
 
 def test_links_video_novos_sem_link_na_midia_e_falha(monkeypatch):
@@ -92,6 +92,9 @@ def test_anexo_cortado_nao_fica_como_baixado(tmp_path, monkeypatch):
         def iter_content(self, chunk_size):
             yield b'x' * 2000
             raise ConnectionError('caiu')
+
+        def close(self):
+            pass
     monkeypatch.setattr(hotmark.requests, 'get', lambda *a, **k: R())
     destino = tmp_path / 'Guia.pdf'
     assert not hotmark.baixar_arquivo_direto('https://cdn/Guia.pdf', str(destino), str(tmp_path))
@@ -104,6 +107,9 @@ def test_anexo_comprimido_nao_passa_por_cortado(tmp_path, monkeypatch):
 
         def iter_content(self, chunk_size):
             yield b'x' * 5000
+
+        def close(self):
+            pass
     monkeypatch.setattr(hotmark.requests, 'get', lambda *a, **k: R())
     destino = tmp_path / 'lista.csv'
     assert hotmark.baixar_arquivo_direto('https://cdn/lista.csv', str(destino), str(tmp_path))
@@ -119,7 +125,7 @@ def test_modo_terminal_pega_descricao_e_anexos_pela_api(tmp_path, monkeypatch):
     monkeypatch.setattr(hotmark.time, 'sleep', lambda s: None)
     monkeypatch.setattr(hotmark.requests.Session, 'get', lambda *a, **k: (_ for _ in ()).throw(OSError('sem rede')))
     vistos = []
-    monkeypatch.setattr(hotmark, 'baixar_materiais_da_aula', lambda pasta, lesson, s, b: vistos.append(lesson.get('attachments')))
+    monkeypatch.setattr(hotmark, 'baixar_materiais_da_aula', lambda pasta, lesson, s, b: (vistos.append(lesson.get('attachments')), 0))
     hotmark.executar_download_do_curso({'courseName': 'C', 'modules': [{'name': 'M', 'lessons': [
         {'title': 'A', 'hash': 'h', 'url': 'https://hotmart.com/club/x/products/1/content/h'}]}]})
     assert vistos == [anexos]

@@ -148,7 +148,7 @@ def test_ponta_a_ponta_com_motor_de_verdade(tmp_path, monkeypatch):
     monkeypatch.setattr(painel_motor, 'links_video_novos', lambda s, p, h: [f'https://novo/{h}.m3u8'])
     monkeypatch.setattr(painel_motor, 'anexos_pela_api', lambda *a: [])
     monkeypatch.setattr(painel_motor, 'descricao_pela_api', lambda *a: '<p>Descrição</p>')
-    monkeypatch.setattr(painel_motor, 'baixar_materiais_da_aula', lambda *a: False)
+    monkeypatch.setattr(painel_motor, 'baixar_materiais_da_aula', lambda *a: (False, 0))
 
     def baixar(url, saida, modo, progresso):
         progresso(50.0)
@@ -185,7 +185,11 @@ def test_rotas_da_vitrine():
     assert status == 200 and json.loads(corpo) == [{'pasta': 'A'}]
     pedir(porta, '/ver_curso', ext, b'{"pasta": "A"}')
     pedir(porta, '/baixar_curso', ext, b'{"pasta": "A"}')
-    assert motor.chamadas == [('ver_curso', ('A',)), ('baixar_curso', ('A',))]
+    pedir(porta, '/enfileirar', ext, b'{"pasta": "B"}')
+    pedir(porta, '/tirar_da_fila', ext, b'{"pasta": "B"}')
+    pedir(porta, '/pausar', ext, b'{}')
+    assert motor.chamadas == [('ver_curso', ('A',)), ('baixar_curso', ('A',)), ('enfileirar', ('B',)),
+                              ('tirar_da_fila', ('B',)), ('parar', ())]
     srv.shutdown()
 
 
@@ -194,7 +198,7 @@ def test_nome_antigo_sumiu():
     arquivos = ['painel.py', 'painel_motor.py', 'hotmark.py'] + [
         os.path.join('extensao_hotmart', f) for f in os.listdir(os.path.join(raiz, 'extensao_hotmart')) if '.' in f]
     com_nome_antigo = [f for f in arquivos if f.endswith(('.py', '.js', '.json', '.html', '.css'))
-                       and any('Hot Downloader' in linha and 'ATALHO_ANTIGO' not in linha
+                       and any('hot downloader' in linha.lower() and 'ATALHO_ANTIGO' not in linha
                                for linha in open(os.path.join(raiz, f), encoding='utf-8'))]
     assert com_nome_antigo == []
 
@@ -213,7 +217,7 @@ def test_pagina_nova():
     assert '<title>Baixai</title>' in PAGINA and 'id="grade"' in PAGINA
     for p in ('aqua', 'y2k', 'ps2', 'colina'):
         assert f'data-p="{p}"' in PAGINA
-    for rota in ('/cursos', '/ver_curso', '/baixar_curso', '/estado', '/abrir', '/turbo', '/pasta'):
+    for rota in ('/cursos', '/ver_curso', '/baixar_curso', '/estado', '/abrir', '/turbo', '/pasta', '/enfileirar', '/tirar_da_fila'):
         assert f"'{rota}'" in PAGINA
 
 
@@ -229,3 +233,10 @@ def test_script_da_pagina_compila(tmp_path):
     js.write_text('\n'.join(re.findall(r'<script>(.*?)</script>', PAGINA, re.S)), encoding='utf-8')
     r = subprocess.run(['node', '--check', str(js)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+
+
+def test_versao_igual_no_painel_e_na_extensao():
+    from painel import PAGINA
+    raiz = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(raiz, 'extensao_hotmart', 'manifest.json'), encoding='utf-8') as f:
+        assert f"Baixai {json.load(f)['version']}," in PAGINA

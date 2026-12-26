@@ -13,11 +13,11 @@ import sys
 import threading
 import time
 import datetime
+import html
 import json
 import re
-import glob
 import subprocess
-import unicodedata
+import tempfile
 import urllib.parse
 from urllib.parse import urljoin
 import requests
@@ -25,6 +25,16 @@ from bs4 import BeautifulSoup
 
 
 def sanitize_filename(name):
+    """Nome aceito pelo Windows, sem mexer no que o autor escreveu ('100 ideias', 'Curso Completo', '101.pdf')."""
+    nome = re.sub(r'[\r\n\t\u00A0]+', ' ', str(name or ''))
+    nome = re.sub(r'[/\\|]|(?<=\d):(?=\d)', '-', nome)  # 14/10 -> 14-10
+    nome = re.sub(r'[<>:"?*\x00-\x1F]', '', nome)
+    # O Windows corta ponto no fim da pasta e o caminho para de existir
+    return re.sub(r'\s+', ' ', nome).strip().rstrip('. ') or 'aula'
+
+
+def nome_ate_2_0(name):
+    """Regra de nomes até a versão 2.0 (apagava números e palavras). Só serve para achar as pastas já baixadas."""
     if not name:
         return "aula"
     # 1. Normaliza quebras de linha e espaços
@@ -211,12 +221,13 @@ def download_video_ffmpeg(m3u8_url, output_path, base_folder="."):
         partial_path
     ]
 
+    erros = tempfile.TemporaryFile()
     try:
         process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True
+            stderr=erros,  # num PIPE sem leitor o FFMPEG trava depois de 4 KB de erros
+            encoding='utf-8', errors='replace'
         )
 
         cur_seconds = 0.0
@@ -272,7 +283,8 @@ def download_video_ffmpeg(m3u8_url, output_path, base_folder="."):
             loga(base_folder, "INFO", f"Vídeo concluído: {output_path}")
             return True, final_mb, "OK"
         else:
-            err = process.stderr.read().strip()
+            erros.seek(0)
+            err = erros.read().decode('utf-8', 'replace').strip()
             err_summary = "Erro 403 Forbidden (Token expirado ou link de legenda)" if "403" in err else (err[:100] if err else "Erro desconhecido no FFMPEG")
             print(f"      [ERRO] FFMPEG falhou: {err_summary}")
             loga(base_folder, "ERROR", f"FFMPEG erro ({output_path}): {err}")
@@ -283,6 +295,8 @@ def download_video_ffmpeg(m3u8_url, output_path, base_folder="."):
         print(f"      [ERRO] Exceção no download do vídeo: {e}")
         loga(base_folder, "ERROR", f"Exceção FFMPEG: {e}")
         return False, 0.0, str(e)
+    finally:
+        erros.close()
 
 
 GATEWAY_HOTMART = 'https://api-club-course-consumption-gateway-ga.cb.hotmart.com'
@@ -292,6 +306,7 @@ def links_video_novos(session, product_id, lesson_hash):
     """
     Pede à Hotmart links .m3u8 recém-assinados para a aula.
     Devolve [] se a aula não tem vídeo e None se o pedido falhou (internet ou login).
+    Levanta LoginRecusado se a Hotmart não aceita mais o login.
     Os links capturados pela extensão vencem ~8 min depois (hdnts st/exp); uma vez iniciado,
     o FFMPEG segue com o token de 24h que vem dentro do próprio playlist.
     """
@@ -303,6 +318,8 @@ def links_video_novos(session, product_id, lesson_hash):
                 r = requests.get(f'{GATEWAY_HOTMART}/v2/web/lessons/{lesson_hash}', headers={**session.headers, 'x-product-id': product_id}, timeout=20)
                 if r.status_code == 200:
                     break
+                if r.status_code == 401:
+                    raise LoginRecusado()
             except requests.RequestException as e:
                 print(f"      [AVISO] Falha ao pedir link novo ({type(e).__name__}), tentando de novo...")
             time.sleep(3)
@@ -324,6 +341,8 @@ def links_video_novos(session, product_id, lesson_hash):
             print("      [AVISO] Hotmart não devolveu o link de todos os vídeos da aula")
             return None
         return urls
+    except LoginRecusado:
+        raise
     except Exception as e:
         print(f"      [AVISO] Erro ao montar link novo: {type(e).__name__}")
         return None
@@ -367,6 +386,18 @@ def descricao_pela_api(session, product_id, lesson_hash):
 ANEXO_HOTMART = 'https://api-club-hot-club-api.cb.hotmart.com/rest/v3/attachment/{}/download'
 
 
+class LoginRecusado(Exception):
+    """A Hotmart respondeu 401: o login não vale mais, mesmo que a data de validade diga que sim."""
+
+
+def tem_internet():
+    try:
+        requests.head(GATEWAY_HOTMART, timeout=8)
+        return True
+    except requests.RequestException:
+        return False
+
+
 def link_do_anexo(session, product_id, file_id):
     """Link assinado (CloudFront) para baixar um anexo da Hotmart ('' se não deu)."""
     try:
@@ -378,13 +409,15 @@ def link_do_anexo(session, product_id, file_id):
 
 
 def anexos_pela_api(session, product_id, lesson_hash):
-    """Anexos da aula com link de download pronto, na ordem da página ([] se a API não respondeu)."""
+    """Anexos da aula com link de download pronto, na ordem da página (None se a API não respondeu)."""
     try:
         r = session.get(f'{GATEWAY_HOTMART}/v1/pages/{lesson_hash}/complementary-content',
                         headers={'x-product-id': product_id}, timeout=20)
-        lista = (r.json().get('attachments') or []) if r.status_code == 200 else []
+        if r.status_code != 200:
+            return None
+        lista = r.json().get('attachments') or []
     except Exception:
-        return []
+        return None
     return [{'fileName': a.get('fileName'), 'fileMembershipId': a.get('fileMembershipId'),
              'url': link_do_anexo(session, product_id, a.get('fileMembershipId'))}
             for a in sorted(lista, key=lambda a: a.get('fileOrder') or 0)]
@@ -399,67 +432,35 @@ def link_exportacao_google(url):
     return f'https://docs.google.com/{m.group(1)}/d/{m.group(2)}/export?format={fmt}', fmt
 
 
-def extrair_google_drive_urls(html_content):
-    if not html_content:
-        return []
-    urls = []
-    pattern = r'drive\.google\.com/file/d/([a-zA-Z0-9_-]+)'
-    matches = re.findall(pattern, html_content)
-    for file_id in matches:
-        preview_url = f"https://drive.google.com/file/d/{file_id}/preview"
-        download_url = f"https://drive.google.com/uc?export=download&id={file_id}"
-        urls.append((file_id, preview_url, download_url))
-    return urls
+def links_externos(texto):
+    """Links de arquivo na descrição (Google Drive, Google Docs/Planilhas e diretos), sem repetir, na ordem."""
+    texto = html.unescape(texto or '')  # no HTML da Hotmart, o & dos links vem como &amp;
+    drive = re.findall(r'drive\.google\.com/(?:file/d/|(?:open|uc)\?(?:[^"\'\s<>]*&)?id=)([\w-]+)', texto)
+    docs = re.findall(r'https?://docs\.google\.com/(?:document|spreadsheets|presentation)/d/(?!e/)[\w-]+', texto)
+    diretos = re.findall(r'https?://[^\s<>\"\'\)]+?\.(?:pdf|zip|rar|7z|docx?|xlsx?|pptx?|epub|csv|txt|tar\.gz)(?:\?[^\s<>\"\'\)]*)?',
+                         texto, flags=re.IGNORECASE)
+    # confirm=t pula a página "não foi possível verificar vírus" dos arquivos grandes
+    return list(dict.fromkeys([f'https://drive.usercontent.google.com/download?id={i}&export=download&confirm=t' for i in drive]
+                              + docs + diretos))
 
 
-def baixar_google_drive(file_id, download_url, output_path, first_folder):
-    try:
-        session = requests.Session()
-        response = session.get(download_url, stream=True)
-        if 'confirm' in response.text or 'virus scan warning' in response.text.lower():
-            soup = BeautifulSoup(response.text, 'html.parser')
-            for link in soup.find_all('a'):
-                href = link.get('href', '')
-                if 'export=download' in href and 'confirm' in href:
-                    download_url = 'https://drive.google.com' + href
-                    response = session.get(download_url, stream=True)
-                    break
-
-        if response.status_code == 200:
-            with open(output_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-            if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
-                return True
-        return False
-    except Exception as e:
-        loga(first_folder, "ERRO", f"Exceção Google Drive {file_id}: {e}")
-        return False
-
-
-def extrair_links_arquivos_diretos(text):
-    if not text:
-        return []
-    pattern = r'https?://[^\s<>\"\'\)]+?\.(?:pdf|zip|rar|7z|docx?|xlsx?|pptx?|epub|csv|txt|tar\.gz)(?:\?[^\s<>\"\'\)]*)?'
-    return list(set(re.findall(pattern, text, flags=re.IGNORECASE)))
+def _generico(nome):
+    return os.path.splitext(nome)[0].lower() in ('', 'material', 'anexo', 'material_anexo')
 
 
 def extrair_nome_real_do_anexo(url, nome_fornecido="material.pdf", response=None):
-    clean_fornecido = sanitize_filename(nome_fornecido or "")
-    if clean_fornecido and clean_fornecido.lower() not in ["material.pdf", "material", "anexo.pdf", "anexo", ""]:
+    clean_fornecido = sanitize_filename(nome_fornecido or "material.pdf")
+    if not _generico(clean_fornecido):
         return clean_fornecido
 
     if response and 'Content-Disposition' in response.headers:
         cd = response.headers['Content-Disposition']
         match_utf8 = re.search(r"filename\*\s*=\s*UTF-8''([^;\s]+)", cd, re.IGNORECASE)
         if match_utf8:
-            name = urllib.parse.unquote(match_utf8.group(1))
-            return sanitize_filename(name)
+            return sanitize_filename(urllib.parse.unquote(match_utf8.group(1)))
         match_std = re.search(r'filename\s*=\s*"?([^";\n]+)"?', cd, re.IGNORECASE)
         if match_std:
-            name = urllib.parse.unquote(match_std.group(1))
-            return sanitize_filename(name)
+            return sanitize_filename(urllib.parse.unquote(match_std.group(1)))
 
     if url:
         parsed = urllib.parse.urlparse(url)
@@ -476,23 +477,37 @@ def extrair_nome_real_do_anexo(url, nome_fornecido="material.pdf", response=None
             if unquoted and len(unquoted) > 2 and '.' in unquoted:
                 return sanitize_filename(unquoted)
 
-    return clean_fornecido or "material.pdf"
+    return clean_fornecido
 
 
-def baixar_arquivo_direto(url, output_path, base_folder=".", session=None):
+def _caminho_livre(pasta, nome, usados):
+    """Caminho do arquivo; se outro material desta aula já usou o nome, vira "nome (2).pdf"."""
+    raiz, ext = os.path.splitext(nome)
+    caminho, n = os.path.join(pasta, nome), 2
+    while os.path.normcase(caminho) in usados:
+        caminho, n = os.path.join(pasta, f'{raiz} ({n}){ext}'), n + 1
+    return caminho
+
+
+def baixar_arquivo_direto(url, output_path, base_folder=".", session=None, usados=None):
+    """
+    Baixa um arquivo e devolve True se ele está no disco. usados (set) guarda os caminhos dos materiais desta
+    aula: sem ele, dois anexos diferentes com o mesmo nome passariam por "já baixado".
+    """
+    usados = set() if usados is None else usados
+    r = None
     try:
         headers = {
             'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
             'Referer': 'https://hotmart.com/'
         }
-
+        curr_dir, nome = os.path.split(output_path)
         final_url = url
 
         # 0. Google Docs/Planilhas/Apresentações: troca a página do editor pelo link de exportação
         export_url, export_ext = link_exportacao_google(url)
         if export_url:
-            final_url = export_url
-            output_path = os.path.splitext(output_path)[0] + '.' + export_ext
+            final_url, nome = export_url, os.path.splitext(nome)[0] + '.' + export_ext
 
         # 1. Se a URL for da API de download de anexo, resolve a URL real (S3/CDN) do JSON
         if '/attachment/' in url and '/download' in url:
@@ -506,114 +521,87 @@ def baixar_arquivo_direto(url, output_path, base_folder=".", session=None):
             except Exception:
                 pass
 
-        # 2. Descobre o nome real do arquivo se o caminho atual for genérico
-        curr_dir = os.path.dirname(output_path)
-        curr_name = os.path.basename(output_path)
-        real_name = extrair_nome_real_do_anexo(final_url, curr_name)
-        final_output_path = os.path.join(curr_dir, real_name)
-
-        if os.path.exists(final_output_path) and os.path.getsize(final_output_path) > 1024:
-            return True
-
-        os.makedirs(curr_dir, exist_ok=True)
+        # 2. Com nome próprio, dá para saber antes de pedir se o arquivo já está no disco
+        nome = extrair_nome_real_do_anexo(final_url, nome)
+        if not export_url and not _generico(nome):
+            destino = _caminho_livre(curr_dir, nome, usados)
+            if os.path.exists(destino) and os.path.getsize(destino) > 1024:
+                usados.add(os.path.normcase(destino))
+                return True
 
         # 3. Baixa o arquivo binário da URL final
         r = requests.get(final_url, headers=headers, stream=True, timeout=60)
-        if r.status_code == 200:
-            ctype = r.headers.get('Content-Type', '').lower()
-            if 'text/html' in ctype and not final_output_path.endswith('.html'):
-                loga(base_folder, "WARN", f"Ignorado arquivo pois retornou página HTML: {final_url}")
-                return False
+        if r.status_code != 200:
+            loga(base_folder, "WARN", f"Status {r.status_code} ao baixar {final_url}")
+            return False
+        if 'text/html' in r.headers.get('Content-Type', '').lower() and not nome.endswith('.html'):
+            loga(base_folder, "WARN", f"Ignorado arquivo pois retornou página HTML: {final_url}")
+            return False
 
-            header_name = extrair_nome_real_do_anexo(final_url, real_name, response=r)
-            if header_name and header_name != real_name and header_name.lower() not in ["material.pdf", "material"]:
-                final_output_path = os.path.join(curr_dir, header_name)
-
+        # O nome de verdade de um Google Docs só vem no cabeçalho da resposta
+        do_cabecalho = extrair_nome_real_do_anexo(final_url, 'material.pdf' if export_url else nome, r)
+        if not (export_url and _generico(do_cabecalho)):
+            nome = do_cabecalho
+        destino = _caminho_livre(curr_dir, nome, usados)
+        # Com gzip o Content-Length é do comprimido e o requests entrega descomprimido
+        esperado = 0 if r.headers.get('Content-Encoding') else int(r.headers.get('Content-Length') or 0)
+        if not (esperado and os.path.exists(destino) and os.path.getsize(destino) == esperado):
+            os.makedirs(curr_dir, exist_ok=True)
             # Grava em .part e só dá o nome final no fim: arquivo cortado não passa por "já baixado"
-            parcial = f'{final_output_path}.{threading.get_ident()}.part'
+            parcial = f'{destino}.{threading.get_ident()}.part'
             try:
                 with open(parcial, 'wb') as f:
-                    for chunk in r.iter_content(chunk_size=8192):
+                    for chunk in r.iter_content(chunk_size=65536):
                         if chunk:
                             f.write(chunk)
-                # Com gzip o Content-Length é do comprimido e o requests entrega descomprimido
-                esperado = 0 if r.headers.get('Content-Encoding') else int(r.headers.get('Content-Length') or 0)
-                if esperado and os.path.getsize(parcial) != esperado:
-                    raise IOError(f'veio {os.path.getsize(parcial)} de {esperado} bytes')
-                os.replace(parcial, final_output_path)
+                tamanho = os.path.getsize(parcial)
+                if not tamanho or (esperado and tamanho != esperado):
+                    raise IOError(f'veio {tamanho} de {esperado} bytes')
+                os.replace(parcial, destino)
             finally:
                 if os.path.exists(parcial):
                     os.remove(parcial)
-            if os.path.exists(final_output_path) and os.path.getsize(final_output_path) > 0:
-                mb = os.path.getsize(final_output_path) / (1024 * 1024)
-                print(f"      [MATERIAL] ✓ Baixado: {os.path.basename(final_output_path)} ({mb:.1f} MB)")
-                loga(base_folder, "INFO", f"Material baixado: {final_output_path}")
-                return True
-        else:
-            loga(base_folder, "WARN", f"Status {r.status_code} ao baixar {final_url}")
+            print(f"      [MATERIAL] ✓ Baixado: {os.path.basename(destino)} ({tamanho / (1024 * 1024):.1f} MB)")
+            loga(base_folder, "INFO", f"Material baixado: {destino}")
+        usados.add(os.path.normcase(destino))
+        return True
     except Exception as e:
         loga(base_folder, "WARN", f"Falha download direto {url}: {e}")
-    return False
+        return False
+    finally:
+        if r is not None:
+            r.close()
 
 
 def baixar_materiais_da_aula(lesson_folder_path, lesson, session, base_folder="."):
     """
-    Baixa todos os materiais e anexos de uma aula: Google Drive, Links Diretos (PDF/ZIP/Planilhas) e Anexos Hotmart.
+    Baixa os anexos da Hotmart e os arquivos linkados na descrição (Google Drive, Docs e links diretos).
+    Devolve (baixou algo, quantos anexos da Hotmart falharam). Link externo morto ou privado só vai para o log.
     """
-    desc = lesson.get('description', '')
-    attachments = lesson.get('attachments', [])
     mat_folder = os.path.join(lesson_folder_path, 'Materiais')
-    baixou_algo = False
+    produto = re.search(r'/products/(\d+)/', lesson.get('url', ''))
+    usados, vistos = set(), set()
+    baixou_algo, falhas = False, 0
 
-    # 1. Google Drive Links na descrição
-    gdrive_files = extrair_google_drive_urls(desc)
-    if gdrive_files:
-        os.makedirs(mat_folder, exist_ok=True)
-        for fid, prev, durl in gdrive_files:
-            fpath = os.path.join(mat_folder, f"gdrive_{fid}.pdf")
-            if not os.path.exists(fpath):
-                ok = baixar_google_drive(fid, durl, fpath, base_folder)
-                if ok:
-                    print(f"      [G-DRIVE] ✓ Material baixado: gdrive_{fid}.pdf")
-                    baixou_algo = True
-            else:
-                baixou_algo = True
+    def baixar(url, nome):
+        nonlocal baixou_algo
+        vistos.add(link_exportacao_google(url)[0] or url)
+        ok = baixar_arquivo_direto(url, os.path.join(mat_folder, nome), base_folder, session, usados)
+        baixou_algo = baixou_algo or ok
+        return ok
 
-    # 2. Links diretos de arquivos (ex: http://focoemsec.com/arquivo/30dias.pdf) e Google Docs/Planilhas na descrição
-    direct_links = extrair_links_arquivos_diretos(desc) + list(set(re.findall(r'https?://docs\.google\.com/(?:document|spreadsheets|presentation)/d/[\w-]+', desc or '')))
-    if direct_links:
-        os.makedirs(mat_folder, exist_ok=True)
-        for durl in direct_links:
-            path_part = durl.split('?')[0]
-            fname = sanitize_filename(os.path.basename(path_part))
-            if not fname or '.' not in fname:
-                fname = "material_anexo.pdf"
-            fpath = os.path.join(mat_folder, fname)
-            ok = baixar_arquivo_direto(durl, fpath, base_folder, session)
-            if ok:
-                baixou_algo = True
+    for att in lesson.get('attachments') or []:
+        att_id = att.get('fileMembershipId')
+        url = att.get('url') or att.get('directDownloadUrl')
+        if not url and att_id and session and produto:
+            url = link_do_anexo(session, produto.group(1), att_id)
+        ok = bool(url) and baixar(url, extrair_nome_real_do_anexo(url, att.get('fileName') or att.get('name') or f"anexo_{att_id or 'mat'}.pdf"))
+        falhas += bool(att_id) and not ok
 
-    # 3. Anexos listados explicitamente na aula
-    if attachments:
-        os.makedirs(mat_folder, exist_ok=True)
-        for att in attachments:
-            url = att.get('url') or att.get('directDownloadUrl')
-            att_id = att.get('fileMembershipId')
-            raw_name = att.get('fileName') or att.get('name') or ""
-            fname = extrair_nome_real_do_anexo(url, raw_name or f"anexo_{att_id or 'mat'}.pdf")
-            fpath = os.path.join(mat_folder, fname)
-
-            if url:
-                ok = baixar_arquivo_direto(url, fpath, base_folder, session)
-                if ok:
-                    baixou_algo = True
-            elif att_id and session:
-                produto = re.search(r'/products/(\d+)/', lesson.get('url', ''))
-                d_url = link_do_anexo(session, produto.group(1), att_id) if produto else ''
-                if d_url and baixar_arquivo_direto(d_url, fpath, base_folder, session):
-                    baixou_algo = True
-
-    return baixou_algo
+    for url in links_externos(lesson.get('description')):
+        if (link_exportacao_google(url)[0] or url) not in vistos:
+            baixar(url, 'material.pdf')
+    return baixou_algo, falhas
 
 
 def sessao_hotmart(data):
@@ -633,14 +621,27 @@ def sessao_hotmart(data):
 TITULO_MAX = 60
 
 
+def nome_existente(pai, novo, antigo):
+    """O nome novo, a não ser que em pai só exista a pasta com o nome que a versão 2.0 dava (nada baixa de novo)."""
+    if antigo != novo and not os.path.isdir(os.path.join(pai, novo)) and os.path.isdir(os.path.join(pai, antigo)):
+        return antigo
+    return novo
+
+
 def pasta_da_aula(base_folder, mod, m_idx, lesson, l_idx):
     """(pasta da aula, título sanitizado) no formato 01_MODULO/02_AULA. Não cria pastas."""
-    mod_name = sanitize_filename(mod.get('name', f"Modulo_{m_idx}"))
-    mod_name = re.sub(r'^\d{1,2}[_ -]+', '', mod_name).strip() if re.match(r'^\d{1,2}[_ -]', mod_name) else mod_name
-    # Título cortado: pasta + arquivo repetem o título e passariam dos 260 caracteres do Windows
-    l_title = sanitize_filename(lesson.get('title', f"Aula_{l_idx}"))[:TITULO_MAX].rstrip('. ') or 'aula'
-    pasta = os.path.join(base_folder, f"{mod.get('order', m_idx):02d}_{mod_name}", f"{lesson.get('order', l_idx):02d}_{l_title}")
-    return pasta, l_title
+    def modulo(limpar):
+        nome = re.sub(r'^\d{1,2}[_ -]+', '', limpar(mod.get('name', f"Modulo_{m_idx}"))).strip()
+        return f"{mod.get('order', m_idx):02d}_{nome}"
+
+    def titulo(limpar):
+        # Título cortado: pasta + arquivo repetem o título e passariam dos 260 caracteres do Windows
+        return limpar(lesson.get('title', f"Aula_{l_idx}"))[:TITULO_MAX].rstrip('. ') or 'aula'
+
+    pasta_mod = os.path.join(base_folder, nome_existente(base_folder, modulo(sanitize_filename), modulo(nome_ate_2_0)))
+    ordem = f"{lesson.get('order', l_idx):02d}_"
+    l_title = nome_existente(pasta_mod, ordem + titulo(sanitize_filename), ordem + titulo(nome_ate_2_0))[len(ordem):]
+    return os.path.join(pasta_mod, ordem + l_title), l_title
 
 
 def executar_download_do_curso(data):
@@ -648,7 +649,8 @@ def executar_download_do_curso(data):
     Executa o download de todos os módulos e aulas fornecidos no mapa do curso
     e exibe um relatório final confirmando sucessos e listando com precisão os erros.
     """
-    course_name = sanitize_filename(data.get('courseName', 'Curso_Hotmart'))
+    course_name = data.get('courseName') or 'Curso_Hotmart'
+    course_name = nome_existente('Cursos', sanitize_filename(course_name), nome_ate_2_0(course_name))
     modules = data.get('modules', [])
 
     if not modules:
@@ -700,14 +702,20 @@ def executar_download_do_curso(data):
                 salvar_descricao(lesson_folder_path, l_desc)
 
             # 2. Baixa todos os materiais, anexos, PDFs e Google Drive da aula
-            tem_material = baixar_materiais_da_aula(lesson_folder_path, lesson, session, base_folder)
+            tem_material, sem_baixar = baixar_materiais_da_aula(lesson_folder_path, lesson, session, base_folder)
+            if sem_baixar:
+                falhas.append({"module": mod_name, "title": l_title, "reason": f"{sem_baixar} anexo(s) não baixaram"})
 
             # 3. Troca o link capturado (vence em ~8 min) por um recém-assinado
             # ponytail: aula com 2+ vídeos baixa só o primeiro no terminal; o painel baixa todos
 
             def renovar_link(atual):
                 if l_hash and product_match:
-                    novos = links_video_novos(session, product_match.group(1), l_hash)
+                    try:
+                        novos = links_video_novos(session, product_match.group(1), l_hash)
+                    except LoginRecusado:
+                        print("      [AVISO] A Hotmart recusou o login. Salve um curso.json novo pela extensão.")
+                        novos = None
                     if novos:
                         return novos[0]
                 return atual
@@ -787,8 +795,9 @@ def executar_download_do_curso(data):
 
 
 def main():
+    sys.stdout.reconfigure(errors='replace')  # saída redirecionada em cp1252 não tem os símbolos do progresso
     print("\n" + "=" * 65)
-    print("      HOT DOWNLOADER · modo terminal      ")
+    print("      BAIXAI · modo terminal      ")
     print("=" * 65)
 
     # 1. Se existir argumento de arquivo JSON ou curso.json

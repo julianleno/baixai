@@ -6,14 +6,16 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
 from datetime import datetime, timedelta
 
-from hotmark import (anexos_pela_api, baixar_materiais_da_aula, curso_pela_api, descricao_pela_api, links_video_novos, loga,
-                     pasta_da_aula, salvar_descricao, sanitize_filename, sessao_hotmart)
+from hotmark import (LoginRecusado, anexos_pela_api, baixar_materiais_da_aula, curso_pela_api, descricao_pela_api,
+                     links_video_novos, loga, nome_ate_2_0, nome_existente, pasta_da_aula, salvar_descricao,
+                     sanitize_filename, sessao_hotmart, tem_internet)
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 
@@ -23,6 +25,8 @@ MODOS = {
     'leve': {'aulas': 1, 'pedacos': 2, 'prioridade_baixa': True},
 }
 MODOS_PADRAO = {'turbo_aulas': 3, 'leve_kbps': 1024}
+# Fica na pasta da aula do começo ao fim do download: sem ele, aula interrompida nos materiais passaria por pronta
+PENDENTE = '.incompleta'
 
 
 def _na_janela(hora, inicio, fim):
@@ -120,22 +124,73 @@ def _criar_job():
     return k32, job
 
 
-def validade_token(token):
-    """Data de validade (campo exp) do JWT, sem verificar assinatura."""
+def _campo_do_token(token, campo):
+    """Um campo do JWT, sem verificar assinatura (None se não der)."""
     try:
         meio = token.split('.')[1]
-        exp = json.loads(base64.urlsafe_b64decode(meio + '=' * (-len(meio) % 4)))['exp']
-        return datetime.fromtimestamp(exp)
+        return json.loads(base64.urlsafe_b64decode(meio + '=' * (-len(meio) % 4)))[campo]
     except Exception:
         return None
+
+
+def validade_token(token):
+    try:
+        return datetime.fromtimestamp(_campo_do_token(token, 'exp'))
+    except Exception:
+        return None
+
+
+def _gravar_json(caminho, dados):
+    """Grava ao lado e troca no fim: queda de luz no meio não deixa o arquivo pela metade."""
+    texto = json.dumps(dados, ensure_ascii=False, indent=2)
+    parcial = f'{caminho}.{threading.get_ident()}.tmp'
+    with open(parcial, 'w', encoding='utf-8') as f:
+        f.write(texto)
+    for tentativa in range(20):
+        try:
+            return os.replace(parcial, caminho)
+        except PermissionError:  # no Windows, a troca falha enquanto alguém está lendo o arquivo
+            if tentativa == 19:
+                os.remove(parcial)
+                raise
+            time.sleep(0.05)
+
+
+def _produto(data):
+    """Número do produto na Hotmart: o mesmo clube pode ter vários cursos."""
+    if data.get('productId'):
+        return str(data['productId'])
+    urls = (str(aula.get('url', '')) for mod in data.get('modules') or [] for aula in mod.get('lessons') or [])
+    return next((m.group(1) for m in (re.search(r'/products/(\d+)/', u) for u in urls) if m), None)
+
+
+def _matar(processo):
+    """Mata o yt-dlp e os filhos dele (só processos que o painel abriu)."""
+    if os.name == 'nt':
+        subprocess.run(['taskkill', '/T', '/F', '/PID', str(processo.pid)], capture_output=True,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+        return
+    try:
+        os.killpg(processo.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _manter_acordado():
+    """O Windows não suspende enquanto esta thread viver (ES_CONTINUOUS | ES_SYSTEM_REQUIRED). A tela apaga normalmente."""
+    if os.name == 'nt':
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)
 
 
 def _video_pronto(arq):
     return os.path.isfile(arq) and os.path.getsize(arq) > 10240
 
 
-def aula_baixada(pasta, titulo):
-    return _video_pronto(os.path.join(pasta, f'{titulo}.mp4'))
+def aula_baixada(pasta, titulo, video=True):
+    if os.path.exists(os.path.join(pasta, PENDENTE)):
+        return False
+    return _video_pronto(os.path.join(pasta, f'{titulo}.mp4')) if video else os.path.isdir(pasta)
 
 
 _PARADO = threading.Event()
@@ -214,7 +269,7 @@ class Motor:
         self.baixar_video = baixar_video or self._baixar_ytdlp
         self.config = self._ler_config()
         self.raiz = self.config.get('pasta') or raiz
-        self.movendo = False
+        self.movendo = self.sem_internet = False
         self.override = None  # (modo, expira) escolhido no interruptor
         self.data, self.base, self.aulas = None, None, []
         self.rodando, self.modo_em_uso, self.token_vencido = False, None, False
@@ -240,15 +295,37 @@ class Motor:
             cfg = {}
         cfg.setdefault('auto', {'ativo': True, 'inicio': 0, 'fim': 7})
         cfg['modos'] = {**MODOS_PADRAO, **cfg.get('modos', {})}
+        cfg.setdefault('fila', [])  # pastas dos próximos cursos, na ordem
+        cfg.setdefault('continuar', False)  # estava baixando: volta sozinho quando o painel abrir de novo
         return cfg
 
     def _salvar_config(self):
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            json.dump(self.config, f, ensure_ascii=False, indent=2)
+        _gravar_json(self.config_path, self.config)
+
+    def _lembrar(self, baixando):
+        if self.config['continuar'] != baixando:
+            self.config['continuar'] = baixando
+            self._salvar_config()
 
     # ---------- curso ----------
+    def _pasta_do_curso(self, data):
+        nome = str(data.get('courseName') or '')
+        nome = nome_existente(self.raiz, sanitize_filename(nome), nome_ate_2_0(nome)) if nome.strip(' .') else 'Curso_Hotmart'
+        produto = _produto(data)
+        try:
+            with open(os.path.join(self.raiz, nome, 'curso.json'), encoding='utf-8') as f:
+                outro = _produto(json.load(f))
+        except (OSError, ValueError, AttributeError):
+            outro = None
+        # Dois cursos do mesmo clube chegam com o mesmo nome: o segundo não pode gravar por cima do primeiro
+        com_numero = f'{nome} {produto}'
+        if produto and ((outro and outro != produto) or os.path.isdir(os.path.join(self.raiz, com_numero))):
+            return com_numero
+        return nome
+
     @_serial
     def carregar_curso(self, data):
+        """Recebe um curso da extensão. Se outro está baixando, entra na fila em vez de interromper."""
         if not data.get('modules') and data.get('productId'):
             # Coleta rápida: a extensão manda só login + produto, e a grade vem da API
             club = data.get('subdomain') or data.get('courseName', '')
@@ -257,20 +334,22 @@ class Motor:
                 raise ValueError('Não consegui pegar a grade do curso na Hotmart. Confira se o login está válido '
                                  'e se a internet está funcionando.')
             data = dict(data, modules=modulos)
-        estava_rodando = self.rodando
-        self.pausar()
-        nome = sanitize_filename(data.get('courseName', '') or '')
-        if not nome.strip(' .'):  # '..' ou vazio sairia da pasta Cursos
-            nome = 'Curso_Hotmart'
-        base = os.path.join(self.raiz, nome)
+        base = os.path.join(self.raiz, self._pasta_do_curso(data))
         os.makedirs(base, exist_ok=True)
         caminho = os.path.join(base, 'curso.json')
-        with open(caminho, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        ocupado = self.rodando or self._retomar_apos_login  # baixando, ou parado só à espera de login novo
+        if ocupado and not self._eh_ativo(caminho):
+            _gravar_json(caminho, data)
+            self._resumos.pop(_chave(caminho), None)
+            na_fila = self.enfileirar(os.path.basename(base))
+            self.atualizar_login(data.get('token', ''))
+            return {'ok': True, 'na_fila': na_fila}
+        self.pausar()
+        _gravar_json(caminho, data)
         self.config['ultimo_curso'] = caminho
         self._salvar_config()
         self._montar(data, base)
-        if estava_rodando:
+        if ocupado:
             self.rodar()
 
     @_serial
@@ -278,8 +357,12 @@ class Motor:
         """Troca o login do curso por um mais novo (vindo da extensão) e retoma se parou por login vencido."""
         if not self.data or not token:
             return False
-        novo, atual = validade_token(token), validade_token(self.data.get('token', ''))
+        velho = self.data.get('token', '')
+        novo, atual = validade_token(token), validade_token(velho)
         if novo is None or (atual is not None and novo <= atual):
+            return False
+        contas = {_campo_do_token(token, 'sub'), _campo_do_token(velho, 'sub')} - {None}
+        if len(contas) > 1:  # login de outra conta da Hotmart não abre os cursos desta
             return False
         with self._lock:
             self.data['token'] = token
@@ -287,8 +370,7 @@ class Motor:
             if self.session:
                 self.session.headers['authorization'] = f'Bearer {token}'
             retomar, self._retomar_apos_login = self._retomar_apos_login, False
-        with open(os.path.join(self.base, 'curso.json'), 'w', encoding='utf-8') as f:
-            json.dump(self.data, f, ensure_ascii=False, indent=2)
+        _gravar_json(os.path.join(self.base, 'curso.json'), self.data)
         if retomar:
             self.rodar()
         return True
@@ -321,8 +403,7 @@ class Motor:
                 if mover and os.path.isdir(antiga) and not os.path.exists(base):
                     shutil.move(antiga, base)  # outro disco: copia tudo e só depois apaga a antiga
                 os.makedirs(base, exist_ok=True)
-                with open(os.path.join(base, 'curso.json'), 'w', encoding='utf-8') as f:
-                    json.dump(self.data, f, ensure_ascii=False, indent=2)
+                _gravar_json(os.path.join(base, 'curso.json'), self.data)
                 self.config['ultimo_curso'] = os.path.join(base, 'curso.json')
                 self._montar(self.data, base)
             self.raiz = self.config['pasta'] = nova
@@ -342,36 +423,43 @@ class Motor:
             self.rodar()
 
     def abrir(self, indice, tipo):
-        """Abre a pasta da aula ou o vídeo baixado no programa padrão do Windows."""
+        """Abre a pasta da aula ou o vídeo baixado no programa padrão do computador."""
         if not isinstance(indice, int) or not 0 <= indice < len(self.aulas):
             return False
         a = self.aulas[indice]
         if tipo == 'video':
-            if not aula_baixada(a['pasta'], a['titulo']):
-                return False
             alvo = os.path.join(a['pasta'], f"{a['titulo']}.mp4")
+            if not _video_pronto(alvo):
+                return False
         else:
             alvo = a['pasta']
             if not os.path.isdir(alvo):
                 return False
-        os.startfile(alvo)
+        if os.name == 'nt':
+            os.startfile(alvo)
+        else:
+            subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', alvo])
         return True
 
     def carregar_ultimo(self):
         caminho = self.config.get('ultimo_curso')
         if not caminho or not os.path.isfile(caminho):
             return False
-        with open(caminho, encoding='utf-8') as f:
-            self._montar(json.load(f), os.path.dirname(caminho))
+        try:
+            with open(caminho, encoding='utf-8') as f:
+                self._montar(json.load(f), os.path.dirname(caminho))
+        except Exception as e:  # curso.json quebrado não pode impedir o painel de abrir
+            loga(self.raiz, 'ERROR', f'Não abri o último curso ({caminho}): {e}')
+            return False
         return True
 
     def _montar(self, data, base):
         aulas = []
         for modulo, pasta, titulo, lesson in _aulas_do_curso(data, base):
             video = _tem_video(lesson)
-            if video and not aula_baixada(pasta, titulo):
+            if video and not _video_pronto(os.path.join(pasta, f'{titulo}.mp4')):
                 _reaproveitar_nome_antigo(pasta, titulo, sanitize_filename(lesson.get('title', '')))
-            pronta = aula_baixada(pasta, titulo) if video else os.path.isdir(pasta)
+            pronta = aula_baixada(pasta, titulo, video)
             aulas.append({'modulo': modulo, 'titulo': titulo, 'pasta': pasta,
                           'lesson': lesson, 'video': video, 'pct': 0.0, 'motivo': '',
                           'status': 'baixada' if pronta else 'falta'})
@@ -406,7 +494,7 @@ class Motor:
             base = os.path.dirname(caminho)
             aulas = []
             for modulo, pasta, titulo, lesson in _aulas_do_curso(data, base):
-                pronta = aula_baixada(pasta, titulo) if _tem_video(lesson) else os.path.isdir(pasta)
+                pronta = aula_baixada(pasta, titulo, _tem_video(lesson))
                 aulas.append({'modulo': modulo, 'titulo': titulo, 'status': 'baixada' if pronta else 'falta'})
             self._resumos[chave] = (data.get('courseName') or os.path.basename(base), aulas)
         return self._resumos[chave]
@@ -448,14 +536,58 @@ class Motor:
     def baixar_curso(self, pasta):
         """Passa a baixar este curso (um por vez: o atual pausa e continua de onde parou depois)."""
         caminho = self._curso_json(pasta)
+        self.tirar_da_fila(pasta)
         if not self._eh_ativo(caminho):
             self.pausar()
             with open(caminho, encoding='utf-8') as f:
                 data = json.load(f)
+            self._usar_login_mais_novo(data, caminho)
             self.config['ultimo_curso'] = caminho
             self._salvar_config()
             self._montar(data, os.path.dirname(caminho))
         self.rodar()
+
+    def _usar_login_mais_novo(self, data, caminho):
+        """O login novo chega só para o curso ativo; ao trocar de curso na mesma conta, ele vai junto."""
+        atual, velho = (self.data or {}).get('token', ''), data.get('token', '')
+        conta, validade = _campo_do_token(atual, 'sub'), validade_token(atual)
+        if conta and conta == _campo_do_token(velho, 'sub') and validade and validade > (validade_token(velho) or datetime.min):
+            data['token'] = atual
+            _gravar_json(caminho, data)
+
+    # ---------- fila de cursos ----------
+    @_serial
+    def enfileirar(self, pasta):
+        """Põe o curso para baixar quando o atual terminar. True se ficou na fila, False se já começou ou é o atual."""
+        if self._eh_ativo(self._curso_json(pasta)):
+            return False
+        if not self.rodando and not self.token_vencido:
+            self.baixar_curso(pasta)
+            return False
+        if pasta not in self.config['fila']:
+            self.config['fila'].append(pasta)
+            self._salvar_config()
+        return True
+
+    @_serial
+    def tirar_da_fila(self, pasta):
+        if pasta in self.config['fila']:
+            self.config['fila'].remove(pasta)
+            self._salvar_config()
+
+    @_serial
+    def _proximo_da_fila(self):
+        """Curso terminou: começa o próximo da fila que ainda tenha o que baixar."""
+        if self.rodando:
+            return
+        self._lembrar(False)
+        while self.config['fila'] and not self.rodando and not self.token_vencido:
+            pasta = self.config['fila'][0]
+            try:
+                self.baixar_curso(pasta)
+            except Exception as e:  # curso apagado ou quebrado não trava os outros
+                loga(self.raiz, 'ERROR', f'Curso {pasta} saiu da fila: {e}')
+                self.tirar_da_fila(pasta)
 
     # ---------- modo ----------
     def modo(self):
@@ -469,6 +601,7 @@ class Motor:
         self.override = ('turbo' if ligado else 'leve', expira)
         self._aplicar_modo()
 
+    @_serial
     def definir_auto(self, ativo, inicio, fim):
         self.config['auto'] = {'ativo': bool(ativo), 'inicio': int(inicio) % 24, 'fim': int(fim) % 24}
         self.override = None
@@ -515,12 +648,17 @@ class Motor:
         with self._lock:
             if not self.data or self.rodando or self.movendo:
                 return
-            if self._token_venceu():
-                self._login_vencido()
-                return
+            if all(a['status'] != 'falta' for a in self.aulas):  # só sobraram falhas: Continuar tenta de novo
+                for a in self.aulas:
+                    if a['status'] == 'falhou':
+                        a['status'], a['motivo'] = 'falta', ''
             fila = collections.deque(i for i, a in enumerate(self.aulas) if a['status'] == 'falta')
             if not fila:
                 return
+            if self._token_venceu():
+                self._login_vencido()
+                return
+            self.token_vencido = self._retomar_apos_login = False
             self.rodando, self.modo_em_uso = True, self.modo()
             self.session = sessao_hotmart(self.data)
             n = self.config['modos']['turbo_aulas'] if self.modo_em_uso == 'turbo' else MODOS['leve']['aulas']
@@ -529,6 +667,14 @@ class Motor:
             self._trabalhadores = [threading.Thread(target=self._trabalhar, args=(rodada,), daemon=True) for _ in range(n)]
         for t in self._trabalhadores:
             t.start()
+        self._lembrar(True)
+
+    @_serial
+    def parar(self):
+        """Pausa pedida pela pessoa: não volta sozinha ao reabrir o painel nem com login novo."""
+        self.pausar()
+        self._retomar_apos_login = False
+        self._lembrar(False)
 
     @_serial
     def pausar(self):
@@ -536,13 +682,12 @@ class Motor:
             if self._rodada:
                 self._rodada.parar.set()
             processos, trabalhadores = list(self._processos), list(self._trabalhadores)
-        for p in processos:  # só os processos que o painel abriu
-            subprocess.run(['taskkill', '/T', '/F', '/PID', str(p.pid)], capture_output=True,
-                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        for p in processos:
+            _matar(p)
         for t in trabalhadores:
             t.join(2)  # quem ainda estiver baixando materiais termina sozinho e não inicia vídeo
         with self._lock:
-            self.rodando = False
+            self.rodando = self.sem_internet = False
             for a in self.aulas:
                 if a['status'] == 'baixando':
                     a['status'] = 'falta'
@@ -557,6 +702,7 @@ class Motor:
 
     def _trabalhar(self, rodada):
         self._local.rodada = rodada
+        _manter_acordado()
         try:
             while not rodada.parar.is_set():
                 if self._token_venceu():
@@ -568,7 +714,11 @@ class Motor:
                         break
                     aula = self.aulas[rodada.fila.popleft()]
                     aula['status'], aula['pct'] = 'baixando', 0.0
-                self._baixar_aula(aula, rodada)
+                try:
+                    self._baixar_aula(aula, rodada)
+                except Exception as e:  # disco cheio, pasta sem permissão: falha a aula, não o curso
+                    loga(rodada.base, 'ERROR', f'Aula {aula["titulo"]}: {e}')
+                    self._marcar(aula, 'falhou', str(e)[:160])
         finally:
             acabou = False
             with self._lock:
@@ -583,56 +733,102 @@ class Motor:
             if acabou:
                 texto = f"{c['baixada']} de {len(self.aulas)} aulas baixadas"
                 notificar('Download concluído', texto + (f", {c['falhou']} falharam." if c['falhou'] else '.'))
+                threading.Thread(target=self._proximo_da_fila, daemon=True).start()
+
+    def _esperar_internet(self, rodada):
+        """False se a internet está de pé. Se caiu, espera voltar (ou a pausa) e devolve True: a aula tenta de novo."""
+        if tem_internet():
+            return False
+        loga(rodada.base, 'WARN', 'Sem internet: esperando voltar')
+        self.sem_internet = True
+        while not rodada.parar.wait(20) and not tem_internet():
+            pass
+        self.sem_internet = False
+        return True
+
+    def _materiais(self, aula, produto, rodada):
+        """Descrição e anexos da aula. Devolve o motivo da falha ('' se deu tudo certo)."""
+        lesson, pasta = aula['lesson'], aula['pasta']
+        try:
+            os.makedirs(pasta, exist_ok=True)
+            open(os.path.join(pasta, PENDENTE), 'w').close()
+            anexos = lesson.get('attachments')
+            if lesson.get('hash') and produto:
+                if not lesson.get('description'):
+                    lesson['description'] = descricao_pela_api(rodada.session, produto, lesson['hash'])
+                # link assinado vence: pede na hora e não guarda no curso.json
+                da_api = anexos_pela_api(rodada.session, produto, lesson['hash'])
+                if da_api is None and not anexos:
+                    return 'não consegui ver os materiais da aula'
+                anexos = da_api or anexos
+            if lesson.get('description'):
+                salvar_descricao(pasta, lesson['description'])
+            _, falhas = baixar_materiais_da_aula(pasta, {**lesson, 'attachments': anexos or []}, rodada.session, rodada.base)
+            return f"{falhas} {'material não baixou' if falhas == 1 else 'materiais não baixaram'}" if falhas else ''
+        except Exception as e:
+            loga(rodada.base, 'ERROR', f'Materiais de {aula["titulo"]}: {e}')
+            return 'os materiais da aula falharam'
 
     def _baixar_aula(self, aula, rodada):
         lesson, pasta = aula['lesson'], aula['pasta']
-        product = re.search(r'/products/(\d+)/', lesson.get('url', ''))
-        try:
-            os.makedirs(pasta, exist_ok=True)
-            if not lesson.get('description') and lesson.get('hash') and product:
-                lesson['description'] = descricao_pela_api(rodada.session, product.group(1), lesson['hash'])
-            if lesson.get('description'):
-                salvar_descricao(pasta, lesson['description'])
-            if lesson.get('hash') and product:
-                # link assinado vence: pede na hora e não guarda no curso.json
-                anexos = anexos_pela_api(rodada.session, product.group(1), lesson['hash'])
-                lesson = {**lesson, 'attachments': anexos or lesson.get('attachments') or []}
-            baixar_materiais_da_aula(pasta, lesson, rodada.session, rodada.base)
-        except Exception as e:
-            loga(rodada.base, 'ERROR', f'Materiais de {aula["titulo"]}: {e}')
+        m = re.search(r'/products/(\d+)/', lesson.get('url', ''))
+        produto = m.group(1) if m else None
+        falta_material = self._materiais(aula, produto, rodada)
+        if falta_material and not rodada.parar.is_set() and self._esperar_internet(rodada) and not rodada.parar.is_set():
+            falta_material = self._materiais(aula, produto, rodada)
         if rodada.parar.is_set():
             return  # pausado: a aula volta para "falta"
         if not aula['video']:
-            return self._marcar(aula, 'baixada')
+            return self._concluir(aula, falta_material)
         saida = os.path.join(pasta, f'{aula["titulo"]}.mp4')
-        motivo = ''
-        for _ in range(2):
-            novos = links_video_novos(rodada.session, product.group(1), lesson['hash']) if product and lesson.get('hash') else []
+        motivo, tentativas = '', 0
+        while tentativas < 2:
+            try:
+                novos = links_video_novos(rodada.session, produto, lesson['hash']) if produto and lesson.get('hash') else None
+            except LoginRecusado:
+                novos = None
+                if curso_pela_api(rodada.session, produto, '') is None and tem_internet():
+                    # O curso inteiro foi recusado, não só esta aula: insistir marcaria todas como falha
+                    rodada.parar.set()
+                    self._login_vencido()
+                    return
             if rodada.parar.is_set():
                 return
-            if novos is None and not lesson.get('m3u8Url'):
-                motivo = 'não consegui pedir o link do vídeo (internet ou login)'
-                continue
-            urls = novos or [lesson.get('m3u8Url')]
+            if novos == []:
+                aula['video'] = False
+                return self._concluir(aula, falta_material)
+            urls, ok = novos or [lesson.get('m3u8Url')], True
             if not urls[0]:
-                return self._marcar(aula, 'baixada', 'aula sem vídeo')
-            # Vídeos extras antes do principal: "Título.mp4" só existe quando a aula inteira terminou
-            extras = [os.path.join(pasta, f'{aula["titulo"]} ({i}).mp4') for i in range(2, len(urls) + 1)]
-            ok = True
-            for url, arq in zip(urls[1:] + urls[:1], extras + [saida]):
-                if _video_pronto(arq):
-                    continue
-                ok, motivo = self.baixar_video(url, arq, self.modo_em_uso,
-                                               lambda pct, vel=None: aula.update(pct=pct, vel=vel or 0))
-                if rodada.parar.is_set():
-                    return
-                if not ok:
-                    break
+                ok, motivo = False, 'não consegui pedir o link do vídeo (internet ou login)'
+            else:
+                # Vídeos extras antes do principal: "Título.mp4" só existe quando a aula inteira terminou
+                extras = [os.path.join(pasta, f'{aula["titulo"]} ({i}).mp4') for i in range(2, len(urls) + 1)]
+                for url, arq in zip(urls[1:] + urls[:1], extras + [saida]):
+                    if _video_pronto(arq):
+                        continue
+                    ok, motivo = self.baixar_video(url, arq, self.modo_em_uso,
+                                                   lambda pct, vel=None: aula.update(pct=pct, vel=vel or 0))
+                    if rodada.parar.is_set():
+                        return
+                    if not ok:
+                        break
             if ok:
                 rodada.feitas += 1
-                return self._marcar(aula, 'baixada')
+                return self._concluir(aula, falta_material)
+            aula['vel'] = 0
+            if not self._esperar_internet(rodada):  # queda de internet não gasta tentativa
+                tentativas += 1
+            if rodada.parar.is_set():
+                return
         loga(rodada.base, 'ERROR', f'Vídeo falhou ({aula["titulo"]}): {motivo}')
         self._marcar(aula, 'falhou', motivo)
+
+    def _concluir(self, aula, falta_material):
+        if falta_material:
+            return self._marcar(aula, 'falhou', falta_material)
+        if os.path.exists(os.path.join(aula['pasta'], PENDENTE)):
+            os.remove(os.path.join(aula['pasta'], PENDENTE))
+        self._marcar(aula, 'baixada')
 
     def _marcar(self, aula, status, motivo=''):
         with self._lock:
@@ -650,7 +846,8 @@ class Motor:
                 return False, 'pausado'
             p = subprocess.Popen(comando_ytdlp(url, saida, modo, self.config['modos']['leve_kbps']),
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 text=True, encoding='utf-8', errors='replace', creationflags=flags)
+                                 text=True, encoding='utf-8', errors='replace', creationflags=flags,
+                                 start_new_session=os.name != 'nt')
             self._processos.add(p)
             if self._job:
                 from ctypes import wintypes
@@ -667,7 +864,7 @@ class Motor:
             p.wait()
         finally:
             self._processos.discard(p)
-        if p.returncode == 0 and aula_baixada(os.path.dirname(saida), os.path.basename(saida)[:-4]):
+        if p.returncode == 0 and _video_pronto(saida):
             return True, 'OK'
         if '403' in '\n'.join(ultimas):
             return False, '403 (link recusado)'
@@ -687,6 +884,8 @@ class Motor:
                 'curso': (self.data or {}).get('courseName'),
                 'pasta_curso': os.path.basename(self.base) if self.base else None,
                 'rodando': self.rodando,
+                'sem_internet': self.sem_internet,
+                'fila': list(self.config['fila']),
                 'modo': self.modo(),
                 'turbo_auto': dict(self.config['auto']),
                 'turbo_manual_ate': (None if not manual else 'sem prazo' if manual[1] == datetime.max
@@ -699,6 +898,6 @@ class Motor:
                 'modos': dict(self.config['modos']),
                 'pasta': self.raiz,
                 'movendo': self.movendo,
-                'aulas': [{'modulo': x['modulo'], 'titulo': x['titulo'], 'status': x['status'],
+                'aulas': [{'modulo': x['modulo'], 'titulo': x['titulo'], 'status': x['status'], 'video': x['video'],
                            'pct': round(x['pct'], 1), 'motivo': x['motivo']} for x in self.aulas],
             }

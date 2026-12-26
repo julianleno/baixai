@@ -173,6 +173,7 @@ h2{font:700 22px/1.15 var(--titulo);margin:0;overflow-wrap:anywhere}
 .lista td:first-child{white-space:normal;overflow-wrap:anywhere}
 .lista tbody tr:nth-child(even) td{background:color-mix(in srgb,var(--cromo) 55%,var(--cromo2))}
 .lista tr.mod td{font-weight:600;cursor:pointer}
+.lista tr.mod:focus-visible{outline:2px solid var(--azul);outline-offset:-2px}
 .lista tr.mod:hover td{background:color-mix(in srgb,var(--azul) 18%,var(--cromo2))}
 .lista .num{text-align:right;font-variant-numeric:tabular-nums}
 .lista .recuo{padding-left:26px}
@@ -348,7 +349,7 @@ body.arcade .fundo{filter:saturate(1.6) hue-rotate(-25deg) contrast(1.15)}
   <main id="inicio">
     <div class="cabeca">
       <h1>Seus cursos</h1>
-      <p>Um curso baixa por vez. Baixar outro pausa o atual, que continua de onde parou depois.</p>
+      <p>Um curso baixa por vez. Ponha os outros na fila: cada um começa quando o anterior termina.</p>
     </div>
     <div class="grade" id="grade"></div>
 
@@ -389,7 +390,7 @@ body.arcade .fundo{filter:saturate(1.6) hue-rotate(-25deg) contrast(1.15)}
       <div class="barra"></div>
       <div class="corpo">
         <h1 id="cTitulo"></h1>
-        <div class="lcd grande" id="cLcd"></div>
+        <div class="lcd grande"><span id="cLcd" style="display:contents"></span><div class="letreiro" id="cLetreiro" hidden></div></div>
         <div class="progresso" id="cProgresso"><i></i></div>
         <div class="botoes" id="cBotoes"></div>
       </div>
@@ -440,6 +441,13 @@ async function post(caminho, corpo){
   if (!r.ok) throw new Error(j.erro || 'O painel recusou o pedido.');
   return j;
 }
+// Só mexe na página quando algo mudou, e devolve o foco: a atualização a cada 2 s não pode atrapalhar o teclado
+function pinta(el, html){
+  if (el._html === html) return;
+  const focaveis = () => [...el.querySelectorAll('button,tr.mod')], i = focaveis().indexOf(document.activeElement);
+  el._html = html; el.innerHTML = html;
+  if (i >= 0) focaveis()[i]?.focus({preventScroll: true});
+}
 const aviso = t => $('aviso').innerHTML = t ? `<div class="aviso" role="alert">${esc(t)}</div>` : '';
 async function cmd(caminho, corpo){
   ocupado = true;
@@ -474,17 +482,22 @@ async function carregarOutro(){
 function vitrine(){
   let html = '';
   for (const c of cursos){
-    const ativo = c.pasta === est.pasta_curso, rodando = ativo && est.rodando;
+    const ativo = c.pasta === est.pasta_curso, rodando = ativo && est.rodando, vez = est.fila.indexOf(c.pasta) + 1;
     const feitas = ativo ? est.contagem.baixada : c.feitas, total = c.total;
     const p = total ? Math.round(feitas / total * 100) : 0, completo = total > 0 && feitas === total;
-    const estado = rodando ? ['vivo', est.velocidade ? `Baixando a ${fmtVel(est.velocidade)}${est.eta_segundos ? `, termina em cerca de ${fmtTempo(est.eta_segundos)}` : ''}` : 'Baixando']
-                 : completo ? ['ok', 'Completo'] : ['', `Pausado, faltam ${total - feitas} aulas`];
+    const falhou = ativo ? est.contagem.falhou : 0;
+    const estado = rodando && est.sem_internet ? ['', 'Sem internet. Continua sozinho quando voltar']
+                 : rodando ? ['vivo', est.velocidade ? `Baixando a ${fmtVel(est.velocidade)}${est.eta_segundos ? `, termina em cerca de ${fmtTempo(est.eta_segundos)}` : ''}` : 'Baixando']
+                 : completo ? ['ok', 'Completo'] : !total ? ['', 'Nenhuma aula liberada']
+                 : vez ? ['', `Na fila (${vez}º), faltam ${total - feitas} aulas`]
+                 : ['', `Pausado, faltam ${total - feitas} aulas${falhou ? ` (${falhou} com falha)` : ''}`];
     let botoes = `<span class="padrao"><button class="btn" data-abrir="${esc(c.pasta)}">Abrir</button></span>`;
     if (rodando) botoes += '<button class="btn" data-pausar>Pausar</button>';
-    else if (!completo) botoes += ativo ? '<button class="btn" data-rodar>Continuar</button>' : `<button class="btn" data-baixar="${esc(c.pasta)}">Baixar este</button>`;
-    const pergunta = confirmar === c.pasta ? `<div class="confirma" role="status"><strong>Pausar o outro curso?</strong>
-      Baixar este curso pausa ${esc(nomeBonito(est.curso))}. Ele continua de onde parou depois.
-      <div class="botoes"><button class="btn" data-nao>Deixar como está</button><span class="padrao"><button class="btn" data-sim="${esc(c.pasta)}">Baixar este agora</button></span></div></div>` : '';
+    else if (vez) botoes += `<button class="btn" data-tirar="${esc(c.pasta)}">Tirar da fila</button>`;
+    else if (!completo && total) botoes += ativo ? '<button class="btn" data-rodar>Continuar</button>' : `<button class="btn" data-baixar="${esc(c.pasta)}">Baixar este</button>`;
+    const pergunta = confirmar === c.pasta && est.rodando ? `<div class="confirma" role="status"><strong>Outro curso está baixando</strong>
+      Na fila, este começa quando ${esc(nomeBonito(est.curso))} terminar. Baixar agora pausa o outro.
+      <div class="botoes"><span class="padrao"><button class="btn" data-fila="${esc(c.pasta)}">Pôr na fila</button></span><button class="btn" data-sim="${esc(c.pasta)}">Baixar agora</button><button class="btn" data-nao>Cancelar</button></div></div>` : '';
     html += JANELA(c.pasta, `<h2>${esc(nomeBonito(c.nome))}</h2>
       <div class="lcd"><b>${tres(feitas)}</b><span class="apagado">/${total} aulas</span><span>${p}%</span></div>
       <div class="progresso ${rodando ? 'anda' : completo ? 'ok' : ''}" style="--p:${p}%"><i></i></div>
@@ -496,7 +509,7 @@ function vitrine(){
     <li>Abra uma aula do curso na Hotmart.</li><li>Clique na extensão <b>Baixai</b>.</li><li>Clique em <b>Enviar curso para o painel</b>.</li></ol>
     <p class="psiu"><b>Psiu:</b> esta página tem 5 segredos. ${esc(DICA)}</p>
     <p class="psiu"><b>Curtiu?</b> <a href="https://github.com/julianleno/baixai" target="_blank" rel="noopener">Dê uma estrela no GitHub</a>. É de graça e ajuda mais gente a achar o Baixai.</p>`, 'leiame');
-  $('grade').innerHTML = html;
+  pinta($('grade'), html);
 }
 $('grade').onclick = e => {
   const b = e.target.closest('button'); if (!b) return;
@@ -506,6 +519,8 @@ $('grade').onclick = e => {
   else if (b.dataset.baixar){ if (est.rodando){ confirmar = b.dataset.baixar; vitrine(); } else cmd('/baixar_curso', {pasta: b.dataset.baixar}); }
   else if (b.dataset.nao !== undefined){ confirmar = null; vitrine(); }
   else if (b.dataset.sim){ confirmar = null; cmd('/baixar_curso', {pasta: b.dataset.sim}); }
+  else if (b.dataset.fila){ confirmar = null; cmd('/enfileirar', {pasta: b.dataset.fila}); }
+  else if (b.dataset.tirar) cmd('/tirar_da_fila', {pasta: b.dataset.tirar});
 };
 
 /* ---------- tela do curso ---------- */
@@ -519,35 +534,40 @@ const SELO = {baixada:['ok','Baixada'], baixando:['vai','Baixando'], falhou:['er
 function telaCurso(){
   const ativo = vendo === est.pasta_curso;
   const d = ativo ? {curso: est.curso, aulas: est.aulas, contagem: est.contagem} : outro;
-  if (!d){ $('cBotoes').innerHTML = ''; return; }
+  if (!d){ pinta($('cBotoes'), ''); return; }
   const c = d.contagem, total = d.aulas.length, p = total ? Math.round(c.baixada / total * 100) : 0;
   const rodando = ativo && est.rodando, completo = total > 0 && c.baixada === total;
   $('cJanela').classList.toggle('ativa', ativo);
   $('cAba').textContent = vendo;
   $('cTitulo').textContent = nomeBonito(d.curso);
   const vivas = d.aulas.filter(a => a.status === 'baixando');
-  $('cLcd').innerHTML = `<b>${tres(c.baixada)}</b><span class="apagado">/${total} aulas</span>` +
-    (rodando ? `<span>${est.velocidade ? fmtVel(est.velocidade) : 'começando'}</span>${est.eta_segundos ? `<span class="apagado">fim em ~${fmtTempo(est.eta_segundos)}</span>` : ''}` : `<span>${p}%</span>`) +
-    (vivas.length ? `<div class="letreiro"><span>baixando: ${esc(vivas.map(a => a.titulo).join('  +++  '))}</span></div>` : '');
+  pinta($('cLcd'), `<b>${tres(c.baixada)}</b><span class="apagado">/${total} aulas</span>` +
+    (rodando ? `<span>${est.sem_internet ? 'sem internet' : est.velocidade ? fmtVel(est.velocidade) : 'começando'}</span>${est.eta_segundos ? `<span class="apagado">fim em ~${fmtTempo(est.eta_segundos)}</span>` : ''}` : `<span>${p}%</span>`));
+  $('cLetreiro').hidden = !vivas.length;
+  pinta($('cLetreiro'), `<span>baixando: ${esc(vivas.map(a => a.titulo).join('  +++  '))}</span>`);
   $('cProgresso').className = 'progresso' + (rodando ? ' anda' : completo ? ' ok' : '');
   $('cProgresso').style.setProperty('--p', p + '%');
 
   let botoes = '';
+  const naFila = est.fila.includes(vendo);
   if (ativo){
     botoes = rodando ? '<span class="padrao"><button class="btn" id="bPausar">Pausar</button></span>'
            : `<span class="padrao"><button class="btn" id="bRodar" ${completo || est.token_vencido ? 'disabled' : ''}>${c.baixada ? 'Continuar' : 'Começar'}</button></span>`;
     if (c.falhou) botoes += `<button class="btn" id="bFalhas">Tentar ${c.falhou === 1 ? 'a falha' : `as ${c.falhou} falhas`} de novo</button>`;
-  } else if (!completo){
-    botoes = confirmar === vendo ? `<div class="confirma" role="status"><strong>Pausar o outro curso?</strong>
-      Baixar este curso pausa ${esc(nomeBonito(est.curso))}. Ele continua de onde parou depois.
-      <div class="botoes"><button class="btn" id="bNao">Deixar como está</button><span class="padrao"><button class="btn" id="bSim">Baixar este agora</button></span></div></div>`
+  } else if (naFila){
+    botoes = '<button class="btn" id="bTirar">Tirar da fila</button>';
+  } else if (!completo && total){
+    botoes = confirmar === vendo && est.rodando ? `<div class="confirma" role="status"><strong>Outro curso está baixando</strong>
+      Na fila, este começa quando ${esc(nomeBonito(est.curso))} terminar. Baixar agora pausa o outro.
+      <div class="botoes"><span class="padrao"><button class="btn" id="bFila">Pôr na fila</button></span><button class="btn" id="bSim">Baixar agora</button><button class="btn" id="bNao">Cancelar</button></div></div>`
       : '<span class="padrao"><button class="btn" id="bBaixar">Baixar este</button></span>';
   }
-  $('cBotoes').innerHTML = botoes;
+  pinta($('cBotoes'), botoes);
   const on = (id, f) => { if ($(id)) $(id).onclick = f; };
   on('bPausar', () => cmd('/pausar')); on('bRodar', () => cmd('/rodar')); on('bFalhas', () => cmd('/tentar_falhas'));
   on('bBaixar', () => { if (est.rodando){ confirmar = vendo; telaCurso(); } else cmd('/baixar_curso', {pasta: vendo}); });
   on('bNao', () => { confirmar = null; telaCurso(); }); on('bSim', () => { confirmar = null; cmd('/baixar_curso', {pasta: vendo}); });
+  on('bFila', () => { confirmar = null; cmd('/enfileirar', {pasta: vendo}); }); on('bTirar', () => cmd('/tirar_da_fila', {pasta: vendo}));
 
   tabela(d.aulas, ativo);
   $('cTerminal').hidden = !ativo;
@@ -565,23 +585,26 @@ function tabela(aulas, ativo){
     const st = lista.some(a => a.status === 'baixando') ? 'baixando' : lista.some(a => a.status === 'falhou') ? 'falhou'
              : feitas === lista.length ? 'baixada' : 'falta';
     const aberto = abertos.has(nome);
-    html += `<tr class="mod" data-m="${esc(nome)}" aria-expanded="${aberto}"><td>${aberto ? '▾' : '▸'} ${String(n).padStart(2, '0')} ${esc(nome)}</td><td class="num">${feitas}/${lista.length}</td><td><span class="selo ${SELO[st][0]}">${feitas === lista.length ? 'Completo' : SELO[st][1]}</span></td></tr>`;
+    html += `<tr class="mod" role="button" tabindex="0" data-m="${esc(nome)}" aria-expanded="${aberto}"><td>${aberto ? '▾' : '▸'} ${String(n).padStart(2, '0')} ${esc(nome)}</td><td class="num">${feitas}/${lista.length}</td><td><span class="selo ${SELO[st][0]}">${feitas === lista.length ? 'Completo' : SELO[st][1]}</span></td></tr>`;
     if (!aberto) continue;
     for (const a of vis){
       let acoes = '';
-      if (ativo && a.status === 'baixada') acoes += `<button class="acao" data-i="${a.i}" data-t="video" aria-label="Assistir ${esc(a.titulo)}" title="Assistir">${ABRIR.video}</button>`;
+      if (ativo && a.video && a.status === 'baixada') acoes += `<button class="acao" data-i="${a.i}" data-t="video" aria-label="Assistir ${esc(a.titulo)}" title="Assistir">${ABRIR.video}</button>`;
       if (ativo && a.status !== 'falta') acoes += `<button class="acao" data-i="${a.i}" data-t="pasta" aria-label="Abrir a pasta de ${esc(a.titulo)}" title="Abrir a pasta">${ABRIR.pasta}</button>`;
       const info = a.status === 'baixando' ? ` ${Math.floor(a.pct || 0)}%` : '';
       html += `<tr><td class="recuo">${esc(a.titulo)}${a.motivo ? `<br><span class="selo erro">${esc(a.motivo)}</span>` : ''}</td><td class="num">${acoes}</td><td><span class="selo ${SELO[a.status][0]}">${SELO[a.status][1]}${info}</span></td></tr>`;
     }
   }
-  $('tabela').innerHTML = html || '<tr><td colspan="3">Tudo baixado.</td></tr>';
+  pinta($('tabela'), html || `<tr><td colspan="3">${aulas.length ? 'Tudo baixado.' : 'Nenhuma aula liberada neste curso.'}</td></tr>`);
 }
 $('tabela').onclick = e => {
   const b = e.target.closest('.acao');
-  if (b){ post('/abrir', {indice: +b.dataset.i, tipo: b.dataset.t}).catch(x => aviso(x.message)); return; }
+  if (b){ post('/abrir', {indice: +b.dataset.i, tipo: b.dataset.t}).then(r => aviso(r.ok ? '' : 'Não achei o arquivo. Ele foi movido ou apagado?')).catch(x => aviso(x.message)); return; }
   const tr = e.target.closest('tr.mod');
   if (tr){ abertos.has(tr.dataset.m) ? abertos.delete(tr.dataset.m) : abertos.add(tr.dataset.m); telaCurso(); }
+};
+$('tabela').onkeydown = e => {
+  if (e.target.matches('tr.mod') && (e.key === 'Enter' || e.key === ' ')){ e.preventDefault(); e.target.click(); }
 };
 $('pendentes').onchange = () => telaCurso();
 
@@ -591,14 +614,14 @@ function terminal(vivas){
   let html = `<div class="linha"><span class="prompt">voce@casa:~$</span> baixai ${est.rodando ? 'rodar ' + modo : 'status'}</div>`;
   if (est.rodando){
     html += `<div class="linha cinza">curso: ${esc(est.pasta_curso)}, ${est.modo === 'turbo' ? est.modos.turbo_aulas + ' aulas por vez' : '1 aula por vez, sem pesar no PC'}</div>`;
-    html += vivas.length ? vivas.map(a => `<div class="linha">${esc(a.titulo)}</div><div class="linha">[${barra(a.pct || 0)}] ${String(Math.floor(a.pct || 0)).padStart(3)}%</div>`).join('')
+    html += est.sem_internet ? '<div class="linha erro">sem internet. tentando de novo a cada 20 s…</div>' : vivas.length ? vivas.map(a => `<div class="linha">${esc(a.titulo)}</div><div class="linha">[${barra(a.pct || 0)}] ${String(Math.floor(a.pct || 0)).padStart(3)}%</div>`).join('')
                          : '<div class="linha cinza">pegando o link do próximo vídeo…</div>';
   } else {
     const c = est.contagem;
     html += `<div class="linha cinza">pausado. ${c.baixada} baixadas, ${c.falta} faltam${c.falhou ? `, ${c.falhou} falharam` : ''}.</div>`;
     for (const a of est.aulas.filter(a => a.status === 'falhou').slice(0, 4)) html += `<div class="linha erro">x ${esc(a.titulo)}: ${esc(a.motivo)}</div>`;
   }
-  $('termSaida').innerHTML = html + historico.join('');
+  pinta($('termSaida'), html + historico.join(''));
 }
 
 /* ---------- topo e ajustes ---------- */
@@ -647,8 +670,13 @@ function topo(){
   $('manual').textContent = est.turbo_manual_ate ? (est.turbo_manual_ate === 'sem prazo' ? 'Sua escolha manual do Turbo vale até você mudar.' : `Sua escolha manual do Turbo vale até ${est.turbo_manual_ate}.`) : '';
 }
 
+// Redesenhar entre o apertar e o soltar do mouse engole o clique
+let apertado = false;
+addEventListener('pointerdown', () => { apertado = true; }, true);
+for (const ev of ['pointerup', 'pointercancel']) addEventListener(ev, () => setTimeout(() => { apertado = false; }), true);
+
 function desenhar(){
-  if (!est) return;
+  if (!est || apertado) return;
   topo();
   if (vendo) telaCurso(); else vitrine();
 }
@@ -784,9 +812,10 @@ function matrix(){
   setTimeout(() => { clearInterval(id); cv.remove(); }, 6000);
 }
 const COMANDOS = {
-  help: () => linha('comandos: ls, status, rodar, pausar, turbo, clear, cowsay <texto>, matrix, versao, exit', 'cinza'),
+  help: () => linha('comandos: ls, fila, status, rodar, pausar, turbo, clear, cowsay <texto>, matrix, versao, exit', 'cinza'),
   ajuda: () => COMANDOS.help(),
   ls: () => cursos.forEach(c => linha(`${c.pasta}/   ${c.pasta === est.pasta_curso ? est.contagem.baixada : c.feitas}/${c.total} aulas`)),
+  fila: () => est.fila.length ? est.fila.forEach((p, i) => linha(`${i + 1}. ${p}`)) : linha('fila vazia. ponha cursos pela tela Seus cursos.', 'cinza'),
   status: () => { const c = est.contagem; linha(`${c.baixada} baixadas, ${c.falta} faltam, ${c.falhou} falharam. ${est.rodando ? 'Baixando.' : 'Parado.'}`); },
   rodar: () => { linha('ok, rodando.', 'cinza'); cmd('/rodar'); },
   pausar: () => { linha('ok, pausado.', 'cinza'); cmd('/pausar'); },
@@ -794,7 +823,7 @@ const COMANDOS = {
   clear: () => { historico.length = 0; }, limpar: () => { historico.length = 0; },
   cowsay: arg => linha(VACA((arg || 'baixa aí').slice(0, 40))),
   matrix: () => matrix(),
-  versao: () => linha('Baixai 2.0.0, codinome Bondi. Feito com café e nostalgia.'),
+  versao: () => linha('Baixai 2.1.0, codinome Bondi. Feito com café e nostalgia.'),
   exit: () => linha('você não pode sair. Ainda tem aula pra baixar.', 'erro'),
   whoami: () => linha('voce. Dono(a) dos cursos que comprou.'),
   konami: () => { linha('cima, cima, baixo, baixo, esquerda, direita, esquerda, direita, B, A', 'cinza'); fliperama(); },
@@ -882,7 +911,7 @@ def criar_servidor(motor, porta=PORTA):
             acoes = {
                 '/curso': lambda: motor.carregar_curso(corpo),
                 '/rodar': motor.rodar,
-                '/pausar': motor.pausar,
+                '/pausar': motor.parar,
                 '/tentar_falhas': motor.tentar_falhas,
                 '/turbo': lambda: motor.definir_turbo(bool(corpo.get('ligado'))),
                 '/auto': lambda: motor.definir_auto(corpo.get('ativo', True), corpo.get('inicio', 0), corpo.get('fim', 7)),
@@ -893,6 +922,8 @@ def criar_servidor(motor, porta=PORTA):
                 '/escolher_pasta': lambda: {'pasta': escolher_pasta(motor.raiz)},
                 '/ver_curso': lambda: motor.ver_curso(corpo.get('pasta', '')),
                 '/baixar_curso': lambda: motor.baixar_curso(corpo.get('pasta', '')),
+                '/enfileirar': lambda: {'na_fila': motor.enfileirar(corpo.get('pasta', ''))},
+                '/tirar_da_fila': lambda: motor.tirar_da_fila(corpo.get('pasta', '')),
             }
             if self.path not in acoes:
                 return self._responder(404)
@@ -947,10 +978,22 @@ def instalar():
           "$s.TargetPath=$env:ALVO;$s.Arguments=$env:ARGS;$s.WorkingDirectory=$env:PASTA;$s.Save()")
     env = dict(os.environ, ATALHO=atalho, ALVO=pythonw, ARGS=f'"{script}" --sem-navegador', PASTA=AQUI)
     subprocess.run(['powershell', '-NoProfile', '-Command', ps], env=env, check=True)
+    _reativar_no_windows()
     if not _painel_ja_aberto():
         subprocess.Popen([pythonw, script, '--sem-navegador'], cwd=AQUI,
                          creationflags=getattr(subprocess, 'DETACHED_PROCESS', 0))
     print(f'Pronto: o painel liga junto com o Windows e já está rodando em http://127.0.0.1:{PORTA}')
+
+
+def _reativar_no_windows():
+    """Desativado em Configurações > Aplicativos > Inicialização, o atalho existe mas o Windows não o abre."""
+    import winreg
+    chave = r'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder'
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, chave, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.DeleteValue(k, ATALHO)
+    except FileNotFoundError:
+        pass
 
 
 def _apagar_atalho_antigo():
@@ -968,6 +1011,8 @@ def desinstalar():
 
 
 def main():
+    if sys.stdout:  # pythonw não tem saída; redirecionada em cp1252, não tem os símbolos do progresso
+        sys.stdout.reconfigure(errors='replace')
     if '--instalar' in sys.argv:
         return instalar()
     if '--desinstalar' in sys.argv:
@@ -985,6 +1030,8 @@ def main():
         loga(AQUI, 'ERROR', f'Painel não abriu a porta {PORTA}: {e}')
         print(f'A porta {PORTA} está ocupada por outro programa. Feche-o e abra o painel de novo.')
         return
+    if motor.config['continuar']:  # o computador desligou no meio do download
+        motor.rodar()
     if '--sem-navegador' not in sys.argv:
         print(f'Painel em {url}  (Ctrl+C para fechar)')
         webbrowser.open(url)

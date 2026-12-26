@@ -291,10 +291,12 @@
     const response = await origFetch.apply(this, args);
 
     try {
-      const clone = response.clone();
-      clone.json().then((json) => {
-        checkAndEmit(json, url);
-      }).catch(() => {});
+      // Só JSON: clonar vídeo e imagem guardaria o arquivo inteiro na memória à toa
+      if ((response.headers.get("content-type") || "").includes("json")) {
+        response.clone().json().then((json) => {
+          checkAndEmit(json, url);
+        }).catch(() => {});
+      }
     } catch (e) {}
 
     return response;

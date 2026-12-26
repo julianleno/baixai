@@ -274,7 +274,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     chrome.storage.local.get(["courseStructure", "token", "subdomain", "m3u8Url", "lessonTitle"], (res) => {
       const payload = res.courseStructure || {
         courseName: "Curso Hotmart",
-        subdomain: res.subdomain || "novo-mundo-5d",
+        subdomain: res.subdomain || "",
         modules: []
       };
       payload.token = res.token || "";
@@ -371,7 +371,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     const m = ((tab && tab.url) || "").match(/\/club\/([^/?#]+)\/products\/(\d+)/);
     cursoAba = m ? { club: m[1], productId: m[2] } : null;
-    const { token } = await chrome.storage.local.get(["token"]);
+    const { token, isCapturing } = await chrome.storage.local.get(["token", "isCapturing"]);
     const validade = token ? validadeLogin(token) : null;
     const loginOk = !!token && (!validade || validade > new Date());
     hdLogin.textContent = !token ? "sem login" : loginOk ? (validade ? `login até ${validade.toLocaleDateString("pt-BR")}` : "login ok") : "login vencido";
@@ -382,7 +382,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       hdCurso.innerHTML = "";
       hdCurso.append(nomeBonito(cursoAba.club));
       const sub = document.createElement("small");
-      sub.textContent = loginOk ? `Produto ${cursoAba.productId}` : "Recarregue a aula para capturar o login.";
+      sub.textContent = loginOk ? `Produto ${cursoAba.productId}`
+        : isCapturing ? "Recarregue a aula para capturar o login." : "Ligue a captura no botão do topo e recarregue a aula.";
       hdCurso.append(sub);
     }
     sendApiBtn.disabled = !(cursoAba && loginOk);
@@ -413,7 +414,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const corpo = { courseName: cursoAba.club, subdomain: cursoAba.club, productId: cursoAba.productId, token };
       const r = await fetch(`${PAINEL}/curso`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(corpo) });
       const resp = await r.json().catch(() => ({}));
-      showToast(r.ok ? "Curso enviado ao painel." : (resp.erro || `O painel recusou o curso (HTTP ${r.status}).`));
+      showToast(r.ok ? (resp.na_fila ? "Curso enviado. Entrou na fila do painel." : "Curso enviado ao painel.") : (resp.erro || `O painel recusou o curso (HTTP ${r.status}).`));
       atualizarPainel();
     } catch {
       showToast(PAINEL_DESLIGADO);
@@ -426,7 +427,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   atualizarCursoAba();
   atualizarPainel();
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === "local" && changes.token) atualizarCursoAba();
+    if (area === "local" && (changes.token || changes.isCapturing)) atualizarCursoAba();
   });
 
   document.getElementById("openPanelBtn").addEventListener("click", (e) => {
