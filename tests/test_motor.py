@@ -826,6 +826,16 @@ def test_pausar_mata_o_ytdlp_de_verdade(tmp_path, monkeypatch):
     assert esperar(lambda: p.poll() is not None) and m.estado()['contagem']['falta'] == 3
 
 
+def test_pausar_mata_mesmo_se_o_taskkill_falhar(monkeypatch):
+    import subprocess
+    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=os.name != 'nt')
+    if os.name == 'nt':
+        monkeypatch.setattr(painel_motor.subprocess, 'run', lambda *a, **k: None)
+    painel_motor._matar(p)
+    assert p.wait(5) is not None
+    painel_motor._matar(p)  # já morto: não pode dar erro
+
+
 def test_login_novo_com_video_ainda_terminando_retoma(tmp_path, monkeypatch):
     monkeypatch.setattr(painel_motor, 'notificar', lambda *a: None)
     m, solta = motor_com_freio(tmp_path, monkeypatch)
@@ -1383,3 +1393,66 @@ def test_vitrine_conta_as_escolhidas_de_curso_que_nao_e_o_ativo(tmp_path, monkey
     m.carregar_curso(curso_nome('A'))
     m.config['escolhidas']['B'] = [m._aulas_de(m._curso_json('B'))[1][1]['id']]
     assert {c['pasta']: c['escolhidas'] for c in m.cursos()} == {'A': 0, 'B': 1}
+
+
+def curso_esperando_login(tmp_path, monkeypatch):
+    baixou = []
+    m = novo_motor(tmp_path, monkeypatch, lambda u, saida, modo, p: (baixou.append(os.path.basename(saida)), grava(saida), (True, 'OK'))[2])
+    m.carregar_curso(curso(time.time() - 10))
+    m.rodar()
+    assert m.token_vencido and not m.rodando
+    return m, baixou
+
+
+def test_escolher_com_o_curso_todo_esperando_login_nao_encolhe_o_curso(tmp_path, monkeypatch):
+    m, baixou = curso_esperando_login(tmp_path, monkeypatch)
+    pasta = m.estado()['pasta_curso']
+    assert m.baixar_aulas(pasta, [2])['na_frente'] is True
+    m.tirar_aula(pasta, 2)
+    assert m.atualizar_login(token(time.time() + 9999))
+    assert esperar(lambda: m.estado()['contagem']['baixada'] == 3)
+    assert baixou[0] == f"{m.aulas[2]['titulo']}.mp4"
+
+
+def test_escolher_depois_de_pausar_com_login_vencido_retoma_no_login_novo(tmp_path, monkeypatch):
+    m, baixou = curso_esperando_login(tmp_path, monkeypatch)
+    m.parar()
+    m.baixar_aulas(m.estado()['pasta_curso'], [1])
+    assert m.atualizar_login(token(time.time() + 9999))
+    assert esperar(lambda: m.estado()['contagem']['baixada'] == 1 and not m.rodando)
+    assert baixou == [f"{m.aulas[1]['titulo']}.mp4"]
+
+
+def test_escolher_em_curso_inteiro_na_fila_com_o_ativo_parado_baixa_inteiro(tmp_path, monkeypatch):
+    m = novo_motor(tmp_path, monkeypatch, lambda u, saida, modo, p: (grava(saida), (True, 'OK'))[1])
+    m.carregar_curso(curso_nome('B', '2'))
+    m.carregar_curso(curso_nome('A'))
+    m.config['fila'] = ['B']
+    m.baixar_aulas('B', [2])
+    assert esperar(lambda: m.estado()['pasta_curso'] == 'B' and m.estado()['contagem']['baixada'] == 3)
+
+
+def test_passou_na_frente_sobrevive_a_troca_de_velocidade(tmp_path, monkeypatch):
+    m, solta = motor_com_freio(tmp_path, monkeypatch)
+    m.carregar_curso(curso())
+    m.rodar()
+    assert esperar(lambda: m.estado()['contagem'].get('baixando') == 1)
+    m.baixar_aulas(m.estado()['pasta_curso'], [2])
+    m.definir_modos(1, 2048)
+    assert esperar(lambda: m.aulas[2]['status'] == 'baixando')
+    solta.set()
+    assert esperar(lambda: m.estado()['contagem']['baixada'] == 3)
+
+
+def test_curso_reenviado_sem_as_escolhidas_esquece_a_escolha(tmp_path, monkeypatch):
+    m, solta = motor_com_freio(tmp_path, monkeypatch)
+    m.carregar_curso(curso_nome('B', '2'))
+    m.carregar_curso(curso_nome('A'))
+    m.config['escolhidas'] = {'A': ['sumiu'], 'B': ['sumiu']}
+    m.carregar_curso(curso_nome('A'))
+    assert 'A' not in m.config['escolhidas']
+    m.rodar()
+    m.carregar_curso(curso_nome('B', '2'))
+    assert m.config['escolhidas'] == {} and m.config['fila'] == ['B']
+    solta.set()
+    assert esperar(lambda: m.estado()['pasta_curso'] == 'B' and m.estado()['contagem']['baixada'] == 3)

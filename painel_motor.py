@@ -169,6 +169,7 @@ def _matar(processo):
     if os.name == 'nt':
         subprocess.run(['taskkill', '/T', '/F', '/PID', str(processo.pid)], capture_output=True,
                        creationflags=subprocess.CREATE_NO_WINDOW)
+        processo.kill()  # o taskkill às vezes falha com o computador ocupado; se já morreu, não faz nada
         return
     try:
         os.killpg(processo.pid, signal.SIGKILL)
@@ -287,6 +288,7 @@ class Motor:
         self._trabalhadores = []
         self._processos = set()
         self._retomar_apos_login = False
+        self._na_frente = []  # ids que passaram na frente do curso todo: valem até o painel fechar
         self._resumos = {}  # cursos fora do ativo: chave do curso.json -> (nome, aulas)
         self._job = _criar_job()
         if relogio_segundos:
@@ -348,6 +350,8 @@ class Motor:
         if ocupado and not self._eh_ativo(caminho):
             _gravar_json(caminho, data)
             self._resumos.pop(_chave(caminho), None)
+            if self._escolhidas(os.path.basename(base), self._aulas_de(caminho)[1]) == []:
+                del self.config['escolhidas'][os.path.basename(base)]  # as escolhidas saíram da grade nova
             na_fila = self.enfileirar(os.path.basename(base))
             self.atualizar_login(data.get('token', ''))
             return {'ok': True, 'na_fila': na_fila}
@@ -359,6 +363,8 @@ class Motor:
         self._montar(data, base)
         if ocupado:
             self.rodar()
+        else:
+            self._concluir_escolha()
 
     @_serial
     def atualizar_login(self, token):
@@ -465,6 +471,7 @@ class Motor:
     def _montar(self, data, base):
         if self.base and os.path.basename(base) != os.path.basename(self.base):
             self._concluir_escolha()  # depois da troca, o que falhou no curso antigo pareceria ainda pendente
+            self._na_frente = []
         aulas = []
         for modulo, pasta, titulo, lesson in _aulas_do_curso(data, base):
             video = _tem_video(lesson)
@@ -613,11 +620,16 @@ class Motor:
         atual = self.config['escolhidas'].get(pasta)
         if ativo:
             self._esquecer_falhas(novas)
-            if atual is None and self._por_na_rodada(novas, na_frente=True):
-                return {'ok': True, 'na_fila': False}
+            # Esperando login no meio do curso todo também conta: a escolha não pode encolher o que ia voltar inteiro
+            if atual is None and (self._por_na_rodada(novas, na_frente=True) or self.rodando or self._retomar_apos_login):
+                self._na_frente = list(dict.fromkeys([aulas[i]['id'] for i in novas] + self._na_frente))
+                return {'ok': True, 'na_fila': False, 'na_frente': True}
         ocupado = not ativo and (self.rodando or self._retomar_apos_login)
-        if ocupado and atual is None and pasta in self.config['fila']:
-            return {'ok': True, 'na_fila': True}  # já vai baixar inteiro
+        if not ativo and atual is None and pasta in self.config['fila']:  # já ia baixar inteiro, e continua assim
+            if ocupado:
+                return {'ok': True, 'na_fila': True}
+            self.baixar_curso(pasta)
+            return self.baixar_aulas(pasta, novas)
         self.config['escolhidas'][pasta] = list(dict.fromkeys(
             [x for x in atual or [] if x not in refeitas] + [aulas[i]['id'] for i in novas]))
         self._salvar_config()
@@ -776,8 +788,11 @@ class Motor:
                 for a in self.aulas:
                     if a['status'] == 'falhou':
                         a['status'], a['motivo'] = 'falta', ''
-            fila = collections.deque(escolha if escolha is not None else
-                                     (i for i, a in enumerate(self.aulas) if a['status'] == 'falta'))
+            if escolha is None:
+                vez = {x: n for n, x in enumerate(self._na_frente)}
+                escolha = sorted((i for i, a in enumerate(self.aulas) if a['status'] == 'falta'),
+                                 key=lambda i: vez.get(self.aulas[i]['id'], len(vez)))
+            fila = collections.deque(escolha)
             if not fila:
                 if self.token_vencido:  # o login novo chama de novo; encerrar a escolha agora faria ele baixar o curso todo
                     return
@@ -788,6 +803,7 @@ class Motor:
                 return
             if self._token_venceu():
                 self._login_vencido()
+                self._retomar_apos_login = True  # pausaram com o login já vencido: o aviso não se repete, a retomada sim
                 self._lembrar(True)
                 return
             self.token_vencido = self._retomar_apos_login = False

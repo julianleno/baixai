@@ -468,7 +468,7 @@ async function escolher(pasta, aulas){
   // est e outro ainda são os de antes do pedido
   if (r?.na_fila && est.fila.includes(pasta) && !outro?.escolhidas) toast('Este curso já está na fila', 'Ele vai baixar inteiro, com estas aulas junto.', '+');
   else if (r?.na_fila) toast('A escolha entrou na fila', `Começa quando ${nomeBonito(est.curso)} terminar.`, '+');
-  else if (r && est.rodando && !est.escolhidas) toast('Passou na frente', 'Baixa antes do resto do curso.', '+');
+  else if (r?.na_frente) toast('Passou na frente', est.token_vencido ? 'Baixa primeiro quando você renovar o login.' : 'Baixa antes do resto do curso.', '+');
 }
 const textoEscolha = n => n === 1 ? 'Baixar a escolhida' : `Baixar as ${n} escolhidas`;
 const pendente = a => a.status === 'falta' || a.status === 'falhou';
@@ -567,7 +567,7 @@ function telaCurso(){
 
   let botoes = '';
   const naFila = est.fila.includes(vendo), n = d.escolhidas;
-  const tudo = n ? `<button class="btn" id="bTudo" ${ativo && est.token_vencido ? 'disabled' : ''}>Baixar o curso todo</button>` : '';
+  const tudo = n ? '<button class="btn" id="bTudo">Baixar o curso todo</button>' : '';
   if (ativo){
     botoes = rodando ? '<span class="padrao"><button class="btn" id="bPausar">Pausar</button></span>'
            : `<span class="padrao"><button class="btn" id="bRodar" ${completo || est.token_vencido ? 'disabled' : ''}>${n ? textoEscolha(n) : c.baixada ? 'Continuar' : 'Começar'}</button></span>`;
