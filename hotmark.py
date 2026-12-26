@@ -390,6 +390,14 @@ class LoginRecusado(Exception):
     """A Hotmart respondeu 401: o login não vale mais, mesmo que a data de validade diga que sim."""
 
 
+def login_recusado(session, product_id):
+    """True se a Hotmart recusa o login no curso inteiro, e não só em uma aula."""
+    try:
+        return session.get(f'{GATEWAY_HOTMART}/v1/navigation', headers={'x-product-id': product_id}, timeout=20).status_code == 401
+    except requests.RequestException:
+        return False
+
+
 def tem_internet():
     try:
         requests.head(GATEWAY_HOTMART, timeout=8)
@@ -408,11 +416,16 @@ def link_do_anexo(session, product_id, file_id):
         return ''
 
 
-def anexos_pela_api(session, product_id, lesson_hash):
+def anexos_pela_api(session, product_id, lesson_hash, base=None):
     """Anexos da aula com link de download pronto, na ordem da página (None se a API não respondeu)."""
     try:
         r = session.get(f'{GATEWAY_HOTMART}/v1/pages/{lesson_hash}/complementary-content',
                         headers={'x-product-id': product_id}, timeout=20)
+        # Suposição, não documentado: 404 do serviço = aula sem anexos (fica no log). 404 do balanceador (awselb) = rota mudou
+        if r.status_code == 204 or (r.status_code == 404 and 'awselb' not in r.headers.get('server', '')):
+            if base:
+                loga(base, 'AVISO', f'Hotmart respondeu {r.status_code} na lista de anexos da aula {lesson_hash}: tratada como sem anexos')
+            return []
         if r.status_code != 200:
             return None
         lista = r.json().get('attachments') or []
@@ -595,8 +608,11 @@ def baixar_materiais_da_aula(lesson_folder_path, lesson, session, base_folder=".
         url = att.get('url') or att.get('directDownloadUrl')
         if not url and att_id and session and produto:
             url = link_do_anexo(session, produto.group(1), att_id)
-        ok = bool(url) and baixar(url, extrair_nome_real_do_anexo(url, att.get('fileName') or att.get('name') or f"anexo_{att_id or 'mat'}.pdf"))
-        falhas += bool(att_id) and not ok
+        nome = extrair_nome_real_do_anexo(url, att.get('fileName') or att.get('name') or f"anexo_{att_id or 'mat'}.pdf")
+        if not (url and baixar(url, nome)):
+            falhas += bool(att_id)
+            # Guarda o nome: sem isso, outro anexo de mesmo nome ocupa o lugar e este passa por baixado depois
+            usados.add(os.path.normcase(_caminho_livre(mat_folder, nome, usados)))
 
     for url in links_externos(lesson.get('description')):
         if (link_exportacao_google(url)[0] or url) not in vistos:

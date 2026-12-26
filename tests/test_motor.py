@@ -38,6 +38,7 @@ def novo_motor(tmp_path, monkeypatch, baixar):
     monkeypatch.setattr(painel_motor, 'baixar_materiais_da_aula', lambda *a, **k: (False, 0))
     monkeypatch.setattr(painel_motor, 'anexos_pela_api', lambda *a, **k: [])
     monkeypatch.setattr(painel_motor, 'tem_internet', lambda: True)
+    monkeypatch.setattr(painel_motor, 'login_recusado', lambda *a: False)
     m = Motor(raiz=str(tmp_path / 'Cursos'), baixar_video=baixar,
               config_path=str(tmp_path / 'cfg.json'), relogio_segundos=None)
     m.config['auto']['ativo'] = False  # modo Leve fixo (1 trabalhador), independente da hora do teste
@@ -777,7 +778,7 @@ def test_hotmart_recusou_o_login_para_sem_marcar_falhas(tmp_path, monkeypatch):
     def recusa(*a):
         raise painel_motor.LoginRecusado()
     monkeypatch.setattr(painel_motor, 'links_video_novos', recusa)
-    monkeypatch.setattr(painel_motor, 'curso_pela_api', lambda *a: None)
+    monkeypatch.setattr(painel_motor, 'login_recusado', lambda *a: True)
     m.carregar_curso(curso())
     m.rodar()
     assert esperar(lambda: m.token_vencido and not m.rodando)
@@ -823,3 +824,119 @@ def test_pausar_mata_o_ytdlp_de_verdade(tmp_path, monkeypatch):
     p = next(iter(m._processos))
     m.parar()
     assert esperar(lambda: p.poll() is not None) and m.estado()['contagem']['falta'] == 3
+
+
+def test_login_novo_com_video_ainda_terminando_retoma(tmp_path, monkeypatch):
+    monkeypatch.setattr(painel_motor, 'notificar', lambda *a: None)
+    m, solta = motor_com_freio(tmp_path, monkeypatch)
+    m.config['modos']['turbo_aulas'] = 2
+    m.definir_turbo(True)
+    recusar = threading.Event(); recusar.set()
+
+    def links(s, p, h):
+        if h == 'h0' and recusar.is_set():
+            time.sleep(0.2)
+            raise painel_motor.LoginRecusado()
+        return [f'https://novo/{h}.m3u8']
+    monkeypatch.setattr(painel_motor, 'links_video_novos', links)
+    monkeypatch.setattr(painel_motor, 'login_recusado', lambda *a: recusar.is_set())
+    freio = m.baixar_video
+
+    def teimoso(*a):  # como o yt-dlp: só para quando o processo morre, não quando a rodada recebe o sinal
+        solta.wait(1)
+        return freio(*a)
+    m.baixar_video = teimoso
+    m.carregar_curso(curso())
+    m.rodar()
+    assert esperar(lambda: m.token_vencido) and m.rodando
+    recusar.clear()
+    assert m.atualizar_login(token(time.time() + 9999)) is True
+    solta.set()
+    assert esperar(lambda: m.estado()['contagem']['baixada'] == 3)
+
+
+def test_recusa_atrasada_nao_atinge_quem_pausou(tmp_path, monkeypatch):
+    m = novo_motor(tmp_path, monkeypatch, lambda *a: (True, 'OK'))
+    pediu, responde = threading.Event(), threading.Event()
+
+    def recusado(*a):
+        pediu.set(); responde.wait(10)
+        return True
+
+    def links(*a):
+        raise painel_motor.LoginRecusado()
+    monkeypatch.setattr(painel_motor, 'links_video_novos', links)
+    monkeypatch.setattr(painel_motor, 'login_recusado', recusado)
+    m.carregar_curso(curso())
+    m.rodar()
+    velhos = m._trabalhadores
+    assert pediu.wait(5)
+    m.parar()
+    responde.set()
+    [t.join(5) for t in velhos]
+    assert not m.token_vencido and not m._retomar_apos_login
+
+
+def test_reabrir_na_emenda_entre_dois_cursos_anda_a_fila(tmp_path, monkeypatch):
+    m = novo_motor(tmp_path, monkeypatch, lambda u, saida, modo, p: (grava(saida), (True, 'OK'))[1])
+    m.carregar_curso(curso_nome('B', '2'))
+    m.carregar_curso(curso_nome('A'))
+    m.rodar()
+    assert esperar(lambda: m.estado()['contagem']['baixada'] == 3 and not m.config['continuar'])
+    m.config.update(fila=['B'], continuar=True)  # o computador desligou depois de A e antes de B
+    m.rodar()
+    assert esperar(lambda: m.estado()['pasta_curso'] == 'B' and m.estado()['contagem']['baixada'] == 3)
+
+
+def test_login_recusado_em_aula_de_material_para_sem_falhas(tmp_path, monkeypatch):
+    monkeypatch.setattr(painel_motor, 'notificar', lambda *a: None)
+    m = novo_motor(tmp_path, monkeypatch, lambda *a: (True, 'OK'))
+    monkeypatch.setattr(painel_motor, 'anexos_pela_api', lambda *a: None)
+    monkeypatch.setattr(painel_motor, 'login_recusado', lambda *a: True)
+    c = curso()
+    for aula in c['modules'][0]['lessons']:
+        aula.update(noVideo=True, m3u8Url='')
+    m.carregar_curso(c)
+    m.rodar()
+    assert esperar(lambda: m.token_vencido and not m.rodando)
+    assert m.estado()['contagem'] == {'baixada': 0, 'baixando': 0, 'falhou': 0, 'falta': 3}
+
+
+def test_esperando_login_sobrevive_a_reinicio(tmp_path, monkeypatch):
+    monkeypatch.setattr(painel_motor, 'notificar', lambda *a: None)
+    m = novo_motor(tmp_path, monkeypatch, lambda *a: (True, 'OK'))
+    m.carregar_curso(curso(time.time() - 10))
+    m.rodar()
+    assert json.load(open(m.config_path, encoding='utf-8'))['continuar'] is True
+
+
+def test_pasta_antiga_com_lixo_no_nome_e_data_no_titulo(tmp_path, monkeypatch):
+    m = novo_motor(tmp_path, monkeypatch, lambda *a: (True, 'OK'))
+    velha = os.path.join(m.raiz, 'Curso T', '01_Mod', '01_AULA 01 - 1410 (TERÇA) Disponível até 04022027 às')
+    os.makedirs(velha); grava(os.path.join(velha, 'AULA 01 - 1410 (TERÇA) Disponível até 04022027 às.mp4'))
+    c = curso()
+    c['modules'][0]['lessons'][0]['title'] = 'AULA 01 - 14/10 (TERÇA)'
+    m.carregar_curso(c)
+    assert m.estado()['contagem']['baixada'] == 1
+
+
+def test_pasta_em_outra_unidade_nao_e_recusada(tmp_path, monkeypatch):
+    import pytest
+    if os.name != 'nt':
+        pytest.skip('só no Windows há unidades')
+    m = novo_motor(tmp_path, monkeypatch, lambda *a: (True, 'OK'))
+    m.carregar_curso(curso())
+
+    def makedirs(*a, **k):
+        raise OSError('chegou a criar a pasta')
+    monkeypatch.setattr(painel_motor.os, 'makedirs', makedirs)
+    with pytest.raises(OSError, match='chegou'):
+        m.definir_pasta('Q:\\Cursos')
+
+
+def test_reenviar_curso_que_estava_na_fila_tira_da_fila(tmp_path, monkeypatch):
+    m = novo_motor(tmp_path, monkeypatch, lambda *a: (True, 'OK'))
+    m.carregar_curso(curso_nome('A'))
+    m.config['fila'] = ['B']
+    m.carregar_curso(curso_nome('B', '2'))
+    assert m.estado()['pasta_curso'] == 'B' and m.estado()['fila'] == []

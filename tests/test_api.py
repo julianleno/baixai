@@ -130,3 +130,18 @@ def test_modo_terminal_pega_descricao_e_anexos_pela_api(tmp_path, monkeypatch):
         {'title': 'A', 'hash': 'h', 'url': 'https://hotmart.com/club/x/products/1/content/h'}]}]})
     assert vistos == [anexos]
     assert (tmp_path / 'Cursos' / 'C' / '01_M' / '01_A' / 'descricao.txt').read_text(encoding='utf-8') == 'Oi'
+
+
+def test_aula_sem_anexos_nao_e_rota_que_sumiu(tmp_path):
+    class S:
+        def __init__(self, status, server=''):
+            self.r = type('R', (), {'status_code': status, 'headers': {'server': server}})
+
+        def get(self, *a, **k):
+            return self.r
+    assert hotmark.anexos_pela_api(S(204), '1', 'h') == hotmark.anexos_pela_api(S(404), '1', 'h') == []
+    hotmark.anexos_pela_api(S(404), '1', 'h9', str(tmp_path))
+    assert 'respondeu 404 na lista de anexos da aula h9' in (tmp_path / 'log.txt').read_text(encoding='utf-8')
+    assert hotmark.anexos_pela_api(S(404, 'awselb/2.0'), '1', 'h') is None
+    assert hotmark.anexos_pela_api(S(500), '1', 'h') is None
+    assert hotmark.login_recusado(S(401), '1') is True and hotmark.login_recusado(S(500), '1') is False

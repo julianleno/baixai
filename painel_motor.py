@@ -13,8 +13,8 @@ import threading
 import time
 from datetime import datetime, timedelta
 
-from hotmark import (LoginRecusado, anexos_pela_api, baixar_materiais_da_aula, curso_pela_api, descricao_pela_api,
-                     links_video_novos, loga, nome_ate_2_0, nome_existente, pasta_da_aula, salvar_descricao,
+from hotmark import (TITULO_MAX, LoginRecusado, anexos_pela_api, baixar_materiais_da_aula, curso_pela_api, descricao_pela_api,
+                     links_video_novos, loga, login_recusado, nome_ate_2_0, nome_existente, pasta_da_aula, salvar_descricao,
                      sanitize_filename, sessao_hotmart, tem_internet)
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -204,7 +204,7 @@ class _Rodada:
         self.inicio, self.feitas = time.time(), 0
 
 
-def _reaproveitar_nome_antigo(pasta, titulo, completo=''):
+def _reaproveitar_nome_antigo(pasta, titulo, completo):
     """
     A coleta antiga grudava lixo no título ("…Disponível até 04022027 às"). Se a aula de mesmo número
     no módulo já tem um vídeo inteiro com outro nome, renomeia para o nome novo em vez de baixar de novo.
@@ -212,14 +212,15 @@ def _reaproveitar_nome_antigo(pasta, titulo, completo=''):
     """
     modulo, nome = os.path.split(pasta)
     prefixo = nome.split('_', 1)[0] + '_'
+    inicio = completo[:TITULO_MAX].rstrip('. ')
     if not os.path.isdir(modulo):
         return
     for outra in os.listdir(modulo):
         velha = os.path.join(modulo, outra)
         # Só a mesma aula: mesmo número e o nome antigo começa com o nome novo (o lixo vinha no fim)
-        resto = outra[len(prefixo + titulo):]
-        mesma = 'Dispon' in resto or (completo != titulo and outra == prefixo + completo)
-        if outra == nome or not outra.startswith(prefixo + titulo) or not mesma or not os.path.isdir(velha):
+        resto = outra[len(prefixo + inicio):]
+        mesma = 'Dispon' in resto or (completo != inicio and outra == prefixo + completo)
+        if outra == nome or not outra.startswith(prefixo + inicio) or not mesma or not os.path.isdir(velha):
             continue
         videos = [f for f in os.listdir(velha) if f.endswith('.mp4') and not f.endswith('.parcial.mp4')
                   and os.path.getsize(os.path.join(velha, f)) > 10240]
@@ -344,6 +345,7 @@ class Motor:
             na_fila = self.enfileirar(os.path.basename(base))
             self.atualizar_login(data.get('token', ''))
             return {'ok': True, 'na_fila': na_fila}
+        self.tirar_da_fila(os.path.basename(base))
         self.pausar()
         _gravar_json(caminho, data)
         self.config['ultimo_curso'] = caminho
@@ -372,6 +374,7 @@ class Motor:
             retomar, self._retomar_apos_login = self._retomar_apos_login, False
         _gravar_json(os.path.join(self.base, 'curso.json'), self.data)
         if retomar:
+            self.pausar()  # um vídeo da rodada antiga pode ainda estar terminando
             self.rodar()
         return True
 
@@ -382,7 +385,7 @@ class Motor:
         if not os.path.isabs(nova) or nova.startswith('\\\\'):
             raise ValueError('Escolha uma pasta deste computador, por exemplo D:\\Cursos.')
         antiga = self.base
-        if antiga and os.path.normcase(os.path.commonpath([nova, antiga])) == os.path.normcase(antiga):
+        if antiga and (_chave(nova) + os.sep).startswith(_chave(antiga) + os.sep):
             raise ValueError('A pasta nova não pode ficar dentro da pasta do curso.')
         estava_rodando = self.rodando
         self.movendo = True
@@ -457,8 +460,9 @@ class Motor:
         aulas = []
         for modulo, pasta, titulo, lesson in _aulas_do_curso(data, base):
             video = _tem_video(lesson)
-            if video and not _video_pronto(os.path.join(pasta, f'{titulo}.mp4')):
-                _reaproveitar_nome_antigo(pasta, titulo, sanitize_filename(lesson.get('title', '')))
+            for regra in (sanitize_filename, nome_ate_2_0):
+                if video and not _video_pronto(os.path.join(pasta, f'{titulo}.mp4')):
+                    _reaproveitar_nome_antigo(pasta, titulo, regra(lesson.get('title', '')))
             pronta = aula_baixada(pasta, titulo, video)
             aulas.append({'modulo': modulo, 'titulo': titulo, 'pasta': pasta,
                           'lesson': lesson, 'video': video, 'pct': 0.0, 'motivo': '',
@@ -654,9 +658,12 @@ class Motor:
                         a['status'], a['motivo'] = 'falta', ''
             fila = collections.deque(i for i, a in enumerate(self.aulas) if a['status'] == 'falta')
             if not fila:
+                if self.config['continuar']:  # o painel fechou (ou o login venceu) bem na emenda entre dois cursos
+                    threading.Thread(target=self._proximo_da_fila, daemon=True).start()
                 return
             if self._token_venceu():
                 self._login_vencido()
+                self._lembrar(True)
                 return
             self.token_vencido = self._retomar_apos_login = False
             self.rodando, self.modo_em_uso = True, self.modo()
@@ -704,7 +711,7 @@ class Motor:
         self._local.rodada = rodada
         _manter_acordado()
         try:
-            while not rodada.parar.is_set():
+            while rodada.fila and not rodada.parar.is_set():
                 if self._token_venceu():
                     self._login_vencido()
                     rodada.parar.set()
@@ -746,6 +753,17 @@ class Motor:
         self.sem_internet = False
         return True
 
+    def _login_caiu(self, rodada, produto):
+        """True se a Hotmart recusou o login do curso: para a rodada, em vez de marcar aula por aula como falha."""
+        if not produto or rodada.parar.is_set() or not login_recusado(rodada.session, produto):
+            return False
+        with self._lock:  # pausaram ou trocaram de curso enquanto a resposta vinha: não é mais assunto desta rodada
+            if rodada.parar.is_set():
+                return True
+            rodada.parar.set()
+        self._login_vencido()
+        return True
+
     def _materiais(self, aula, produto, rodada):
         """Descrição e anexos da aula. Devolve o motivo da falha ('' se deu tudo certo)."""
         lesson, pasta = aula['lesson'], aula['pasta']
@@ -757,7 +775,7 @@ class Motor:
                 if not lesson.get('description'):
                     lesson['description'] = descricao_pela_api(rodada.session, produto, lesson['hash'])
                 # link assinado vence: pede na hora e não guarda no curso.json
-                da_api = anexos_pela_api(rodada.session, produto, lesson['hash'])
+                da_api = anexos_pela_api(rodada.session, produto, lesson['hash'], rodada.base)
                 if da_api is None and not anexos:
                     return 'não consegui ver os materiais da aula'
                 anexos = da_api or anexos
@@ -776,7 +794,7 @@ class Motor:
         falta_material = self._materiais(aula, produto, rodada)
         if falta_material and not rodada.parar.is_set() and self._esperar_internet(rodada) and not rodada.parar.is_set():
             falta_material = self._materiais(aula, produto, rodada)
-        if rodada.parar.is_set():
+        if rodada.parar.is_set() or (falta_material and self._login_caiu(rodada, produto)):
             return  # pausado: a aula volta para "falta"
         if not aula['video']:
             return self._concluir(aula, falta_material)
@@ -787,10 +805,7 @@ class Motor:
                 novos = links_video_novos(rodada.session, produto, lesson['hash']) if produto and lesson.get('hash') else None
             except LoginRecusado:
                 novos = None
-                if curso_pela_api(rodada.session, produto, '') is None and tem_internet():
-                    # O curso inteiro foi recusado, não só esta aula: insistir marcaria todas como falha
-                    rodada.parar.set()
-                    self._login_vencido()
+                if self._login_caiu(rodada, produto):
                     return
             if rodada.parar.is_set():
                 return

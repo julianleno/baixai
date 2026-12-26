@@ -25,6 +25,7 @@ Atualizado em 26/12/2026, na versão 2.1.0.
 | Login novo só chegava ao curso ativo; ao trocar de curso, "login vencido" | O login acompanha a troca, se for da mesma conta |
 | Login renovado com o painel desligado nunca chegava ao painel | A extensão reenvia enquanto você usa a Hotmart |
 | `curso.json` cortado por queda de luz impedia o painel de abrir | Gravação segura, e curso quebrado não derruba o painel |
+| Se o login vencia ou o computador reiniciava entre dois cursos, o download podia parar sem aviso | Retoma sozinho nos dois casos |
 | **Continuar** não fazia nada quando só restavam falhas | Tenta as falhas de novo |
 | Pausar dava erro em macOS e Linux | Funciona nos dois |
 
@@ -34,6 +35,7 @@ Atualizado em 26/12/2026, na versão 2.1.0.
 - A atualização a cada 2 segundos não engole mais cliques nem tira o foco do teclado; os módulos abrem com Enter.
 - **Captura desligada** agora desliga de verdade: antes, o login continuava sendo guardado e enviado.
 - O modo antigo de coleta não põe mais o vídeo de uma aula em outra.
+- A pasta dos cursos pode mudar para outro disco (antes, erro "Paths don't have the same drive").
 - A extensão pede menos permissões: saíram `cookies`, `scripting` e `clipboardWrite`, que não eram usadas.
 
 ## Dependências
@@ -48,14 +50,14 @@ Atualizado em 26/12/2026, na versão 2.1.0.
 
 ## APIs de que o app depende
 
-Nenhuma é documentada pela Hotmart: podem mudar sem aviso. Em 26/12/2026, sem login, as quatro rotas responderam 401 ou 403 (existem), e rotas inventadas responderam 404.
+Nenhuma é documentada pela Hotmart: podem mudar sem aviso. Em 26/12/2026, testei sem login. O `consumption-gateway-ga` responde 401 a qualquer endereço em `/v1` e `/v2`, até inventado; então o teste mostra que o serviço está no ar, não que cada rota continua igual.
 
 | Uso | Rota | Situação |
 |---|---|---|
-| Grade do curso | `consumption-gateway-ga /v1/navigation` | Existe |
-| Descrição e vídeo da aula | `consumption-gateway-ga /v2/web/lessons/{hash}` | Existe |
-| Lista de anexos | `consumption-gateway-ga /v1/pages/{hash}/complementary-content` | Existe. Os anexos vieram para cá em novembro, e [outros projetos quebraram](https://github.com/OpenSelena/omniget/issues/157); o Baixai já usa a rota nova |
-| Link do anexo | `hot-club-api /rest/v3/attachment/{id}/download` | Existe |
+| Grade do curso | `consumption-gateway-ga /v1/navigation` | Serviço no ar; rota só se confirma com login |
+| Descrição e vídeo da aula | `consumption-gateway-ga /v2/web/lessons/{hash}` | Serviço no ar; rota só se confirma com login |
+| Lista de anexos | `consumption-gateway-ga /v1/pages/{hash}/complementary-content` | Serviço no ar; rota só se confirma com login. Os anexos vieram para cá em novembro, e [outros projetos quebraram](https://github.com/OpenSelena/omniget/issues/157); o Baixai já usa a rota nova |
+| Link do anexo | `hot-club-api /rest/v3/attachment/{id}/download` | Confirmada: responde 403, e endereços inventados respondem 404 |
 | Google Drive | `drive.usercontent.google.com/download` | Testada com arquivos públicos |
 | Extensão → painel | `127.0.0.1:8765` | Chromium 159 não bloqueou, apesar da [proteção nova de rede local](https://developer.chrome.com/blog/local-network-access) |
 
@@ -65,10 +67,11 @@ Nenhuma é documentada pela Hotmart: podem mudar sem aviso. Em 26/12/2026, sem l
 
 ### 1. Antes de divulgar a 2.1.0
 
-1. Baixar uma aula real, com vídeo e anexo, usando login novo.
-2. Publicar a release `v2.1.0`. O repositório ainda não tem nenhuma, então ninguém sabe que versão usa.
-3. Ligar as Issues no GitHub. Estão desligadas, e quem encontra um erro não tem onde avisar.
-4. Escolher a licença. Não há nenhuma aqui nem no projeto original; como o Baixai é um fork, é preciso combinar com o autor, [markssants](https://github.com/markssants/Baixador-de-Curso-Hotmart).
+1. Baixar duas aulas reais com login novo: uma com vídeo e anexo, outra sem anexo. A segunda confirma como a Hotmart responde quando não há anexos; hoje, um 404 é tratado como "sem anexos" e fica no `log.txt`.
+2. Conferir os anexos das aulas baixadas na 2.0. Ela ignorava anexo que falhava, e a 2.1 não volta em aula já contada como baixada.
+3. Publicar a release `v2.1.0`. O repositório ainda não tem nenhuma, então ninguém sabe que versão usa.
+4. Ligar as Issues no GitHub. Estão desligadas, e quem encontra um erro não tem onde avisar.
+5. Escolher a licença. Não há nenhuma aqui nem no projeto original; como o Baixai é um fork, é preciso combinar com o autor, [markssants](https://github.com/markssants/Baixador-de-Curso-Hotmart).
 
 ### 2. Proteção contra quebras
 

@@ -480,7 +480,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     e.preventDefault();
     if (confirm("Deseja limpar todos os dados salvos nesta extensão?")) {
       chrome.runtime.sendMessage({ type: "CLEAR_DATA" }, () => {
-        updateUI({ isCapturing: false });
+        chrome.storage.local.get(["isCapturing"], updateUI);
         showToast("Dados limpos com sucesso.");
       });
     }

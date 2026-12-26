@@ -136,3 +136,13 @@ def test_anexo_da_hotmart_que_falha_e_contado(tmp_path, monkeypatch):
 def test_aula_sem_material_nao_cria_pasta(tmp_path):
     assert hotmark.baixar_materiais_da_aula(str(tmp_path), {'description': 'só texto'}, None, str(tmp_path)) == (False, 0)
     assert not (tmp_path / 'Materiais').exists()
+
+
+def test_anexo_homonimo_que_falhou_baixa_na_segunda_tentativa(tmp_path, monkeypatch):
+    fora = {'https://c/1'}
+    monkeypatch.setattr(hotmark.requests, 'get', lambda url, **k: Download(status=503) if url in fora else Download(url[-1:].encode() * 3000))
+    aula = {'attachments': [{'fileName': 'Apostila.pdf', 'fileMembershipId': i, 'url': f'https://c/{i}'} for i in '12']}
+    assert hotmark.baixar_materiais_da_aula(str(tmp_path), aula, None, str(tmp_path)) == (True, 1)
+    fora.clear()
+    assert hotmark.baixar_materiais_da_aula(str(tmp_path), aula, None, str(tmp_path)) == (True, 0)
+    assert {p.name: p.read_bytes()[:1] for p in (tmp_path / 'Materiais').iterdir()} == {'Apostila.pdf': b'1', 'Apostila (2).pdf': b'2'}

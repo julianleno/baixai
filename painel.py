@@ -672,7 +672,7 @@ function topo(){
 
 // Redesenhar entre o apertar e o soltar do mouse engole o clique
 let apertado = false;
-addEventListener('pointerdown', () => { apertado = true; }, true);
+addEventListener('pointerdown', e => { apertado = !!e.target.closest?.('button,tr.mod'); }, true);
 for (const ev of ['pointerup', 'pointercancel']) addEventListener(ev, () => setTimeout(() => { apertado = false; }), true);
 
 function desenhar(){
