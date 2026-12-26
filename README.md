@@ -21,7 +21,10 @@ Fork de [markssants/Baixador-de-Curso-Hotmart](https://github.com/markssants/Bai
 ## ⚡ O que ele faz
 
 - **Curso em 1 clique:** com uma aula aberta, a extensão manda o curso e o painel monta a grade inteira pela API da Hotmart em segundos.
-- **Vitrine "Seus cursos":** o painel abre mostrando todos os cursos da pasta de download, com o progresso de cada um. Um curso baixa por vez: "Baixar este" pausa o atual, que continua depois de onde parou.
+- **Vitrine "Seus cursos":** o painel abre mostrando todos os cursos da pasta de download, com o progresso de cada um. Um curso baixa por vez.
+- **Você escolhe o que baixar:** uma aula, um módulo ou o curso todo. Aulas escolhidas baixam na ordem dos cliques, e o download para nelas.
+- **Fila de cursos:** ponha outros cursos na fila; cada um começa quando o anterior termina. Um curso enviado pela extensão durante um download entra na fila sozinho.
+- **Feito para passar a noite:** se a internet cai, o painel espera e continua; se o computador reinicia, o download volta quando o painel abre; e o Windows não suspende enquanto há aula baixando (a tela apaga normalmente).
 - **Painel com cara de desktop retrô:** janelas do Mac OS 9, visor LCD, terminal de Linux e 4 papéis de parede anos 2000 (Aqua, Y2K, PS2 e Colina). Rodar, Pausar e Continuar: você para hoje e continua amanhã do ponto onde parou, inclusive no meio de um vídeo.
 - **Download em pedaços paralelos** (estilo IDM) com o [yt-dlp](https://github.com/yt-dlp/yt-dlp). Teste real: 13,8 MB/s com 8 pedaços contra 2,8 MB/s com 1; um vídeo de 1 hora em 11 segundos.
 - **Modo Turbo e modo Leve:**
@@ -39,13 +42,13 @@ Fork de [markssants/Baixador-de-Curso-Hotmart](https://github.com/markssants/Bai
 - **Assistir ou abrir a pasta** de cada aula direto no painel.
 - **Link novo para cada vídeo:** os links de vídeo da Hotmart vencem em ~8 minutos; o download pede um link recém-assinado antes de cada vídeo.
 - **Descrições** em `descricao.txt` e **materiais** em `Materiais/`: anexos da Hotmart (planilhas, PDFs etc.), PDFs, Google Drive e Google Docs/Planilhas/Apresentações públicos (exportados como PDF/XLSX).
-- **Pula o que já baixou:** só conta como baixado o vídeo inteiro; download interrompido continua de onde parou.
+- **Pula o que já baixou:** a aula só conta como baixada com o vídeo inteiro e todos os anexos da Hotmart no disco; download interrompido continua de onde parou.
 
 ---
 
 ## 🛠️ Requisitos
 
-- **Python 3.10+**
+- **Python 3.11+** (o yt-dlp deixou de aceitar o 3.10 em outubro de 2026)
 - **FFmpeg** no PATH (`ffmpeg -version` deve funcionar)
   - Windows: `winget install Gyan.FFmpeg`
   - macOS: `brew install ffmpeg`
@@ -53,8 +56,10 @@ Fork de [markssants/Baixador-de-Curso-Hotmart](https://github.com/markssants/Bai
 - **Navegador Chromium** (Chrome, Edge, Brave, Vivaldi, Opera)
 
 ```bash
-pip install -r requirements.txt
+pip install -U -r requirements.txt
 ```
+
+Rode o mesmo comando ao atualizar o Baixai: ele traz também o yt-dlp novo. Depois, recarregue a extensão na página de extensões do navegador.
 
 ---
 
@@ -73,7 +78,7 @@ python painel.py --instalar
 ```
 
 O painel passa a ligar escondido junto com o Windows, em `http://127.0.0.1:8765`. Parado, não gasta
-nada perceptível. Para desfazer: `python painel.py --desinstalar`. Para abrir só agora, sem instalar:
+nada perceptível. Se você o desativou nos aplicativos de inicialização do Windows, rodar o comando de novo reativa. Para desfazer: `python painel.py --desinstalar`. Para abrir só agora, sem instalar:
 `python painel.py`.
 
 > O `--instalar` usa a pasta Inicializar do Windows. Em macOS/Linux, rode `python painel.py` quando for usar.
@@ -93,6 +98,10 @@ nada perceptível. Para desfazer: `python painel.py --desinstalar`. Para abrir s
 - **Pausar:** para na hora; o vídeo em andamento continua do mesmo ponto quando você rodar de novo.
 - **Interruptor Turbo:** liga ou desliga o modo Turbo. Com o horário automático ligado, a escolha manual vale até a próxima virada; sem ele, até você mudar.
 - **Ligar Turbo sozinho das __h às __h:** horário automático do Turbo ("das 0h às 0h" = o dia todo).
+- **Baixar só esta aula:** abra o curso, clique no módulo e depois na seta ao lado da aula. Com o curso todo baixando, a aula passa na frente; com outro curso baixando, ela entra na fila. No terminal do painel, `baixar` e um pedaço do nome fazem o mesmo.
+- **Baixar só este módulo:** fica no topo do módulo aberto.
+- **Baixar o curso todo:** aparece quando há aulas escolhidas, para voltar a baixar tudo em sequência.
+- **Pôr na fila / Tirar da fila:** ao pedir outro curso com um baixando, você escolhe entre a fila e baixar agora. No terminal do painel, `fila` mostra a ordem.
 - **Tentar falhas de novo:** aparece quando alguma aula falhou; o motivo fica ao lado da aula.
 - **Ajustes:** aulas ao mesmo tempo no Turbo, limite de banda do Leve e a **pasta de download** (botão **Escolher pasta**; marque **Levar junto o que já baixou** para não baixar de novo).
 - **Login válido até …:** o login vence depois de alguns dias. Quando vencer, o painel para e mostra um aviso do Windows. Abra qualquer aula da Hotmart com a extensão ligada: o login novo chega sozinho e o download continua.
@@ -133,6 +142,12 @@ Títulos com mais de 60 caracteres são cortados no nome da pasta e do vídeo, p
 
 ---
 
+## 🗺️ Próximos passos
+
+O que mudou em cada versão e o que vem depois está em [docs/ROADMAP.md](docs/ROADMAP.md).
+
+---
+
 ## 🧪 Testes
 
 ```bash
@@ -145,7 +160,9 @@ python -m pytest tests -q
 
 **O painel avisa que o login venceu.** Abra qualquer aula da Hotmart com a extensão ligada; o login novo vai sozinho para o painel e o download continua. O que já baixou continua salvo.
 
-**Aula falhou com "não consegui pedir o link do vídeo".** A internet caiu no meio do download. Quando voltar, clique em **Tentar falhas de novo**.
+**Aula falhou com "não consegui pedir o link do vídeo".** A internet está de pé, mas a Hotmart não entregou o link desta aula. Clique em **Tentar falhas de novo**; se continuar, abra a aula na Hotmart e veja se ela toca.
+
+**Aula falhou com "material não baixou".** O vídeo pode já estar na pasta; falta um anexo da Hotmart. **Tentar falhas de novo** busca só o que falta. Links externos mortos na descrição não contam como falha: ficam no `log.txt`.
 
 **O painel mostra 0 cursos depois de usar o modo terminal.** O painel só abre cursos que recebeu. Envie o curso pela extensão (**Enviar ao painel**): ele usa a mesma pasta e pula o que o terminal já baixou.
 
@@ -164,4 +181,5 @@ python -m pytest tests -q
 ## 🔒 Segurança
 
 - O painel só escuta em `127.0.0.1` e só aceita comandos da própria página e da extensão; outros sites abertos no navegador não conseguem controlá-lo.
-- `curso.json` e `painel_config.json` contêm ou apontam para o seu login e ficam fora do git (`.gitignore`). Nunca publique esses arquivos.
+- `curso.json` contém o seu login, e o login da Hotmart traz dentro o seu nome, e-mail e endereço. Ele e o `painel_config.json` ficam fora do git (`.gitignore`). Nunca envie esses arquivos a ninguém, nem para pedir ajuda.
+- Com a captura desligada no popup, a extensão não guarda nem envia o login.

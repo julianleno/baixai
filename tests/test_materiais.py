@@ -15,6 +15,9 @@ class Download:
     def iter_content(self, chunk_size):
         yield self.corpo
 
+    def close(self):
+        pass
+
 
 def test_descricao_html_vira_texto_legivel():
     html = '<p>Oi <a href="https://x.com">site</a></p><ul><li>um</li><li>dois</li></ul>linha<br>quebrada'
@@ -40,11 +43,14 @@ def test_links_na_descricao():
         'https://docs.google.com/spreadsheets/d/AB-1/export?format=xlsx', 'xlsx')
     assert hotmark.link_exportacao_google('https://docs.google.com/document/d/X/edit')[1] == 'pdf'
     assert hotmark.link_exportacao_google('https://site.com/a.pdf') == (None, None)
-    assert hotmark.extrair_google_drive_urls('veja https://drive.google.com/file/d/ID_1/view') == [
-        ('ID_1', 'https://drive.google.com/file/d/ID_1/preview', 'https://drive.google.com/uc?export=download&id=ID_1')]
-    diretos = hotmark.extrair_links_arquivos_diretos('<a href="https://s.com/Guia.PDF?v=2">x</a> https://s.com/pagina')
-    assert diretos == ['https://s.com/Guia.PDF?v=2']
-    assert hotmark.extrair_links_arquivos_diretos('') == []
+    drive = 'https://drive.usercontent.google.com/download?id={}&export=download&confirm=t'
+    assert hotmark.links_externos('veja https://drive.google.com/file/d/ID_1/view e https://drive.google.com/open?id=ID-2 '
+                                  'e https://drive.google.com/uc?export=download&amp;id=ID3 e de novo https://drive.google.com/file/d/ID_1/edit'
+                                  ) == [drive.format('ID_1'), drive.format('ID-2'), drive.format('ID3')]
+    # no HTML da Hotmart o & vem escapado: sem desfazer, o link assinado quebra
+    assert hotmark.links_externos('<a href="https://s.com/Guia.PDF?v=2&amp;sig=a">x</a> https://s.com/pagina') == [
+        'https://s.com/Guia.PDF?v=2&sig=a']
+    assert hotmark.links_externos('') == hotmark.links_externos(None) == []
 
 
 def test_nome_real_do_anexo():
@@ -57,7 +63,7 @@ def test_nome_real_do_anexo():
     assert nome('https://cdn/download?filename%3DAula%25201.pdf&x=1', 'material') == 'Aula 1.pdf'
     assert nome('https://cdn/pasta/Apostila%202.pdf', 'anexo.pdf') == 'Apostila 2.pdf'
     assert nome('https://cdn/download', 'anexo_F1.pdf') == 'anexo_F1.pdf'
-    assert nome('https://cdn/x', '../../fora.pdf') == '....fora.pdf'  # não sai da pasta Materiais
+    assert nome('https://cdn/x', '../../fora.pdf') == '..-..-fora.pdf'  # não sai da pasta Materiais
 
 
 def test_baixar_arquivo_direto(tmp_path, monkeypatch):
@@ -89,46 +95,54 @@ def test_baixar_arquivo_direto(tmp_path, monkeypatch):
     assert not [p for p in os.listdir(tmp_path) if p.endswith('.part')]
 
 
-def test_baixar_google_drive_passa_pelo_aviso_de_virus(tmp_path, monkeypatch):
-    aviso = Download(text='<a href="/uc?export=download&confirm=t&id=ID">Baixar mesmo assim</a>')
-    pedidos = []
-
-    class Sessao:
-        def get(self, url, stream=False):
-            pedidos.append(url)
-            return aviso if len(pedidos) == 1 else Download(corpo=b'%PDF' * 100)
-    monkeypatch.setattr(hotmark.requests, 'Session', Sessao)
-    destino = tmp_path / 'g.pdf'
-    assert hotmark.baixar_google_drive('ID', 'https://drive.google.com/uc?export=download&id=ID', str(destino), str(tmp_path))
-    assert pedidos[1] == 'https://drive.google.com/uc?export=download&confirm=t&id=ID'
-    assert destino.stat().st_size == 400
+def test_nomes_dos_materiais_nao_se_atropelam(tmp_path, monkeypatch):
+    """Até a 2.0, 101.pdf e 102.pdf viravam ".pdf", e o segundo era pulado como já baixado."""
+    corpos = {'https://c/1': b'a' * 3000, 'https://c/2': b'b' * 3000, 'https://c/3': b'c' * 3000}
+    monkeypatch.setattr(hotmark.requests, 'get', lambda url, **k: Download(corpos[url]))
+    aula = {'attachments': [{'fileName': '101.pdf', 'fileMembershipId': 'x', 'url': 'https://c/1'},
+                            {'fileName': '102.pdf', 'fileMembershipId': 'y', 'url': 'https://c/2'},
+                            {'fileName': '101.pdf', 'fileMembershipId': 'z', 'url': 'https://c/3'}]}
+    for _ in range(2):  # na segunda vez, tudo já está no disco e nada muda
+        assert hotmark.baixar_materiais_da_aula(str(tmp_path), aula, None, str(tmp_path)) == (True, 0)
+        pasta = tmp_path / 'Materiais'
+        assert {p.name: p.read_bytes()[:1] for p in pasta.iterdir()} == {'101.pdf': b'a', '102.pdf': b'b', '101 (2).pdf': b'c'}
 
 
-def test_materiais_da_aula_junta_drive_links_e_anexos(tmp_path, monkeypatch):
-    drive, diretos = [], []
-    monkeypatch.setattr(hotmark, 'baixar_google_drive', lambda fid, url, caminho, base: drive.append(fid) or True)
-    monkeypatch.setattr(hotmark, 'baixar_arquivo_direto', lambda url, caminho, base, s: diretos.append(
-        (url, os.path.basename(caminho))) or True)
-    monkeypatch.setattr(hotmark, 'link_do_anexo', lambda s, produto, fid: f'https://cdn/{produto}/{fid}')
-    aula = {
-        'url': 'https://hotmart.com/club/x/products/77/content/h',
-        'description': ('https://drive.google.com/file/d/D1/view e https://s.com/Guia.pdf '
-                        'e https://docs.google.com/document/d/DOC/edit'),
-        'attachments': [{'fileName': 'Planilha.xlsx', 'url': 'https://cdn/assinado'},
-                        {'fileName': 'Sem link.pdf', 'fileMembershipId': 'F9'},
-                        {'fileName': 'Sem nada.pdf'}],
-    }
-    assert hotmark.baixar_materiais_da_aula(str(tmp_path), aula, object(), str(tmp_path))
-    assert drive == ['D1']
-    assert sorted(diretos) == sorted([
-        ('https://s.com/Guia.pdf', 'Guia.pdf'),
-        ('https://docs.google.com/document/d/DOC', 'material_anexo.pdf'),
-        ('https://cdn/assinado', 'Planilha.xlsx'),
-        ('https://cdn/77/F9', 'Sem link.pdf'),
-    ])
-    assert (tmp_path / 'Materiais').is_dir()
+def test_google_docs_e_drive_usam_o_nome_de_verdade(tmp_path, monkeypatch):
+    def get(url, **k):
+        if 'privado' in url:  # página de login no lugar do arquivo
+            return Download(headers={'Content-Type': 'text/html; charset=utf-8'})
+        nome = 'Custos.xlsx' if 'spreadsheets' in url else 'Apostila.pdf'
+        return Download(url.encode() * 50, headers={'Content-Disposition': f"attachment; filename*=UTF-8''{nome}"})
+    monkeypatch.setattr(hotmark.requests, 'get', get)
+    aula = {'description': 'https://docs.google.com/spreadsheets/d/AAA/edit https://docs.google.com/spreadsheets/d/BBB/edit '
+                           'https://drive.google.com/file/d/CCC/view https://drive.google.com/file/d/privado/view',
+            'attachments': [{'fileName': 'https://docs.google.com', 'url': 'https://docs.google.com/spreadsheets/d/AAA/edit'}]}
+    assert hotmark.baixar_materiais_da_aula(str(tmp_path), aula, None, str(tmp_path)) == (True, 0)
+    # a planilha AAA aparece no anexo e na descrição: baixa uma vez só
+    assert sorted(os.listdir(tmp_path / 'Materiais')) == ['Apostila.pdf', 'Custos (2).xlsx', 'Custos.xlsx']
+
+
+def test_anexo_da_hotmart_que_falha_e_contado(tmp_path, monkeypatch):
+    monkeypatch.setattr(hotmark, 'link_do_anexo', lambda s, produto, fid: f'https://cdn/{produto}/{fid}' if fid == 'F9' else '')
+    monkeypatch.setattr(hotmark.requests, 'get', lambda url, **k: Download() if url.endswith('/77/F9') else Download(status=404))
+    aula = {'url': 'https://hotmart.com/club/x/products/77/content/h', 'description': 'https://s.com/morto.pdf',
+            'attachments': [{'fileName': 'Com link.pdf', 'fileMembershipId': 'F9'},
+                            {'fileName': 'Sem link.pdf', 'fileMembershipId': 'F1'}, {'fileName': 'Sem nada.pdf'}]}
+    assert hotmark.baixar_materiais_da_aula(str(tmp_path), aula, object(), str(tmp_path)) == (True, 1)
+    assert os.listdir(tmp_path / 'Materiais') == ['Com link.pdf']
 
 
 def test_aula_sem_material_nao_cria_pasta(tmp_path):
-    assert not hotmark.baixar_materiais_da_aula(str(tmp_path), {'description': 'só texto'}, None, str(tmp_path))
+    assert hotmark.baixar_materiais_da_aula(str(tmp_path), {'description': 'só texto'}, None, str(tmp_path)) == (False, 0)
     assert not (tmp_path / 'Materiais').exists()
+
+
+def test_anexo_homonimo_que_falhou_baixa_na_segunda_tentativa(tmp_path, monkeypatch):
+    fora = {'https://c/1'}
+    monkeypatch.setattr(hotmark.requests, 'get', lambda url, **k: Download(status=503) if url in fora else Download(url[-1:].encode() * 3000))
+    aula = {'attachments': [{'fileName': 'Apostila.pdf', 'fileMembershipId': i, 'url': f'https://c/{i}'} for i in '12']}
+    assert hotmark.baixar_materiais_da_aula(str(tmp_path), aula, None, str(tmp_path)) == (True, 1)
+    fora.clear()
+    assert hotmark.baixar_materiais_da_aula(str(tmp_path), aula, None, str(tmp_path)) == (True, 0)
+    assert {p.name: p.read_bytes()[:1] for p in (tmp_path / 'Materiais').iterdir()} == {'Apostila.pdf': b'1', 'Apostila (2).pdf': b'2'}

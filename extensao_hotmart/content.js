@@ -385,7 +385,7 @@
   });
 
   window.addEventListener("message", (event) => {
-    if (!event.data) return;
+    if (event.source !== window || !event.data) return; // iframes da página não mandam no curso
 
     if (event.data.type === "HOTMART_INTERCEPTED_NAVIGATION") {
       const rawData = event.data.data;
