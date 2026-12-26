@@ -31,6 +31,8 @@ Atualizado em 26/12/2026, na versão 2.1.0.
 
 ### Painel e extensão
 
+- **Escolha de aulas e módulos:** antes, o painel só baixava o curso inteiro em sequência.
+- **Tentar falhas de novo** refaz só as falhas. Antes, com o download andando, elas ficavam para trás.
 - **Fila de cursos**, pela vitrine, pela tela do curso ou enviando pela extensão durante um download.
 - A atualização a cada 2 segundos não engole mais cliques nem tira o foco do teclado; os módulos abrem com Enter.
 - **Captura desligada** agora desliga de verdade: antes, o login continuava sendo guardado e enviado.
@@ -83,7 +85,7 @@ Nenhuma é documentada pela Hotmart: podem mudar sem aviso. Em 26/12/2026, teste
 
 1. Legendas em `.srt` junto do vídeo. Depende de ver, num curso real, como a Hotmart as entrega.
 2. Escolha de qualidade (720p, 1080p, máxima), para quem tem pouco espaço.
-3. Escolher módulos antes de baixar. Hoje só dá pela coleta antiga.
+3. Busca de aula pelo nome na tela do curso.
 4. Nome bonito do curso no lugar do endereço (`formacao-x`).
 
 ### 4. Limpeza

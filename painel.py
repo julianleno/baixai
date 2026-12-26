@@ -425,7 +425,9 @@ const nomeBonito = n => !n ? '' : /\s/.test(n) ? n : n.replace(/[-_]+/g, ' ').re
 const tres = n => String(n).padStart(3, '0');
 const ABRIR = {
   video:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg>',
-  pasta:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H10l2 2.5h6.5A2.5 2.5 0 0 1 21 10v7.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/></svg>'
+  pasta:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H10l2 2.5h6.5A2.5 2.5 0 0 1 21 10v7.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/></svg>',
+  baixar:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>',
+  tirar:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>'
 };
 const JANELA = (aba, corpo, cls = '') => `<article class="janela ${cls}"><div class="aba"><i class="fechar"></i><span>${esc(aba)}</span></div><div class="barra"></div><div class="corpo">${corpo}</div></article>`;
 
@@ -441,20 +443,36 @@ async function post(caminho, corpo){
   if (!r.ok) throw new Error(j.erro || 'O painel recusou o pedido.');
   return j;
 }
-// Só mexe na página quando algo mudou, e devolve o foco: a atualização a cada 2 s não pode atrapalhar o teclado
+// Só mexe na página quando algo mudou, e devolve o foco: a atualização a cada 2 s não pode atrapalhar o teclado.
+// O foco volta para o mesmo botão; se ele sumiu, para outro da mesma aula; senão, para a mesma posição
 function pinta(el, html){
   if (el._html === html) return;
-  const focaveis = () => [...el.querySelectorAll('button,tr.mod')], i = focaveis().indexOf(document.activeElement);
+  const foco = document.activeElement, focaveis = () => [...el.querySelectorAll('button,tr.mod')], i = focaveis().indexOf(foco);
+  const chave = b => b.id || JSON.stringify(b.dataset);
   el._html = html; el.innerHTML = html;
-  if (i >= 0) focaveis()[i]?.focus({preventScroll: true});
+  if (i < 0) return;
+  const novos = focaveis();
+  (novos.find(b => chave(b) === chave(foco)) || novos.find(b => foco.dataset.i && b.dataset.i === foco.dataset.i)
+    || novos[i] || novos.at(-1))?.focus({preventScroll: true});
 }
 const aviso = t => $('aviso').innerHTML = t ? `<div class="aviso" role="alert">${esc(t)}</div>` : '';
 async function cmd(caminho, corpo){
   ocupado = true;
-  try { await post(caminho, corpo); aviso(''); }
+  try { const r = await post(caminho, corpo); aviso(''); return r; }
   catch (e) { aviso(e.message); }
   finally { ocupado = false; atualizar(); }
 }
+async function escolher(pasta, aulas){
+  confirmar = null;
+  const r = await cmd('/baixar_aulas', {pasta, aulas});
+  // est e outro ainda são os de antes do pedido
+  if (r?.na_fila && est.fila.includes(pasta) && !outro?.escolhidas) toast('Este curso já está na fila', 'Ele vai baixar inteiro, com estas aulas junto.', '+');
+  else if (r?.na_fila) toast('A escolha entrou na fila', `Começa quando ${nomeBonito(est.curso)} terminar.`, '+');
+  else if (r && est.rodando && !est.escolhidas) toast('Passou na frente', 'Baixa antes do resto do curso.', '+');
+}
+const textoEscolha = n => n === 1 ? 'Baixar a escolhida' : `Baixar as ${n} escolhidas`;
+const pendente = a => a.status === 'falta' || a.status === 'falhou';
+const escolhida = a => a.escolhida && a.status === 'falta';
 
 /* ---------- navegação: #cursos ou #curso:<pasta> ---------- */
 function rota(){
@@ -494,7 +512,7 @@ function vitrine(){
     let botoes = `<span class="padrao"><button class="btn" data-abrir="${esc(c.pasta)}">Abrir</button></span>`;
     if (rodando) botoes += '<button class="btn" data-pausar>Pausar</button>';
     else if (vez) botoes += `<button class="btn" data-tirar="${esc(c.pasta)}">Tirar da fila</button>`;
-    else if (!completo && total) botoes += ativo ? '<button class="btn" data-rodar>Continuar</button>' : `<button class="btn" data-baixar="${esc(c.pasta)}">Baixar este</button>`;
+    else if (!completo && total) botoes += ativo ? `<button class="btn" data-rodar>${est.escolhidas ? textoEscolha(est.escolhidas) : 'Continuar'}</button>` : `<button class="btn" data-baixar="${esc(c.pasta)}">${c.escolhidas ? textoEscolha(c.escolhidas) : 'Baixar este'}</button>`;
     const pergunta = confirmar === c.pasta && est.rodando ? `<div class="confirma" role="status"><strong>Outro curso está baixando</strong>
       Na fila, este começa quando ${esc(nomeBonito(est.curso))} terminar. Baixar agora pausa o outro.
       <div class="botoes"><span class="padrao"><button class="btn" data-fila="${esc(c.pasta)}">Pôr na fila</button></span><button class="btn" data-sim="${esc(c.pasta)}">Baixar agora</button><button class="btn" data-nao>Cancelar</button></div></div>` : '';
@@ -532,8 +550,7 @@ function porModulo(aulas){
 const SELO = {baixada:['ok','Baixada'], baixando:['vai','Baixando'], falhou:['erro','Falhou'], falta:['','Falta']};
 
 function telaCurso(){
-  const ativo = vendo === est.pasta_curso;
-  const d = ativo ? {curso: est.curso, aulas: est.aulas, contagem: est.contagem} : outro;
+  const ativo = vendo === est.pasta_curso, d = ativo ? est : outro;
   if (!d){ pinta($('cBotoes'), ''); return; }
   const c = d.contagem, total = d.aulas.length, p = total ? Math.round(c.baixada / total * 100) : 0;
   const rodando = ativo && est.rodando, completo = total > 0 && c.baixada === total;
@@ -549,22 +566,30 @@ function telaCurso(){
   $('cProgresso').style.setProperty('--p', p + '%');
 
   let botoes = '';
-  const naFila = est.fila.includes(vendo);
+  const naFila = est.fila.includes(vendo), n = d.escolhidas;
+  const tudo = n ? `<button class="btn" id="bTudo" ${ativo && est.token_vencido ? 'disabled' : ''}>Baixar o curso todo</button>` : '';
   if (ativo){
     botoes = rodando ? '<span class="padrao"><button class="btn" id="bPausar">Pausar</button></span>'
-           : `<span class="padrao"><button class="btn" id="bRodar" ${completo || est.token_vencido ? 'disabled' : ''}>${c.baixada ? 'Continuar' : 'Começar'}</button></span>`;
+           : `<span class="padrao"><button class="btn" id="bRodar" ${completo || est.token_vencido ? 'disabled' : ''}>${n ? textoEscolha(n) : c.baixada ? 'Continuar' : 'Começar'}</button></span>`;
+    botoes += tudo;
     if (c.falhou) botoes += `<button class="btn" id="bFalhas">Tentar ${c.falhou === 1 ? 'a falha' : `as ${c.falhou} falhas`} de novo</button>`;
   } else if (naFila){
-    botoes = '<button class="btn" id="bTirar">Tirar da fila</button>';
+    botoes = '<button class="btn" id="bTirar">Tirar da fila</button><button class="btn" id="bSim">Baixar agora</button>';
+  } else if (confirmar === vendo + '/tudo' && est.rodando){
+    botoes = `<div class="confirma" role="status"><strong>Outro curso está baixando</strong>
+      Baixar este curso todo agora pausa ${esc(nomeBonito(est.curso))}.
+      <div class="botoes"><button class="btn" id="bTudoSim">Baixar agora</button><button class="btn" id="bNao">Cancelar</button></div></div>`;
   } else if (!completo && total){
     botoes = confirmar === vendo && est.rodando ? `<div class="confirma" role="status"><strong>Outro curso está baixando</strong>
       Na fila, este começa quando ${esc(nomeBonito(est.curso))} terminar. Baixar agora pausa o outro.
       <div class="botoes"><span class="padrao"><button class="btn" id="bFila">Pôr na fila</button></span><button class="btn" id="bSim">Baixar agora</button><button class="btn" id="bNao">Cancelar</button></div></div>`
-      : '<span class="padrao"><button class="btn" id="bBaixar">Baixar este</button></span>';
+      : `<span class="padrao"><button class="btn" id="bBaixar">${n ? textoEscolha(n) : 'Baixar este'}</button></span>${tudo}`;
   }
   pinta($('cBotoes'), botoes);
   const on = (id, f) => { if ($(id)) $(id).onclick = f; };
   on('bPausar', () => cmd('/pausar')); on('bRodar', () => cmd('/rodar')); on('bFalhas', () => cmd('/tentar_falhas'));
+  const rodarTudo = () => { confirmar = null; cmd('/rodar_tudo', {pasta: vendo}); };
+  on('bTudo', () => { if (!ativo && est.rodando){ confirmar = vendo + '/tudo'; telaCurso(); } else rodarTudo(); }); on('bTudoSim', rodarTudo);
   on('bBaixar', () => { if (est.rodando){ confirmar = vendo; telaCurso(); } else cmd('/baixar_curso', {pasta: vendo}); });
   on('bNao', () => { confirmar = null; telaCurso(); }); on('bSim', () => { confirmar = null; cmd('/baixar_curso', {pasta: vendo}); });
   on('bFila', () => { confirmar = null; cmd('/enfileirar', {pasta: vendo}); }); on('bTirar', () => cmd('/tirar_da_fila', {pasta: vendo}));
@@ -576,6 +601,7 @@ function telaCurso(){
 
 function tabela(aulas, ativo){
   const so = $('pendentes').checked;
+  $('tabela').pasta = vendo;  // ao trocar de curso, a lista antiga fica na tela até a nova chegar
   let html = '', n = 0;
   for (const [nome, lista] of porModulo(aulas)){
     n++;
@@ -587,19 +613,29 @@ function tabela(aulas, ativo){
     const aberto = abertos.has(nome);
     html += `<tr class="mod" role="button" tabindex="0" data-m="${esc(nome)}" aria-expanded="${aberto}"><td>${aberto ? '▾' : '▸'} ${String(n).padStart(2, '0')} ${esc(nome)}</td><td class="num">${feitas}/${lista.length}</td><td><span class="selo ${SELO[st][0]}">${feitas === lista.length ? 'Completo' : SELO[st][1]}</span></td></tr>`;
     if (!aberto) continue;
+    const livres = lista.filter(a => pendente(a) && !escolhida(a)).map(a => a.i);
+    if (livres.length) html += `<tr><td class="recuo" colspan="3"><button class="btn" id="mod${n}" data-t="modulo" data-aulas="${livres}">Baixar só este módulo (${livres.length} ${livres.length === 1 ? 'aula' : 'aulas'})</button></td></tr>`;
     for (const a of vis){
       let acoes = '';
       if (ativo && a.video && a.status === 'baixada') acoes += `<button class="acao" data-i="${a.i}" data-t="video" aria-label="Assistir ${esc(a.titulo)}" title="Assistir">${ABRIR.video}</button>`;
       if (ativo && a.status !== 'falta') acoes += `<button class="acao" data-i="${a.i}" data-t="pasta" aria-label="Abrir a pasta de ${esc(a.titulo)}" title="Abrir a pasta">${ABRIR.pasta}</button>`;
+      if (escolhida(a)) acoes += `<button class="acao" data-i="${a.i}" data-t="tirar" aria-label="Não baixar ${esc(a.titulo)}" title="Tirar da escolha">${ABRIR.tirar}</button>`;
+      else if (pendente(a)) acoes += `<button class="acao" data-i="${a.i}" data-t="baixar" aria-label="Baixar ${esc(a.titulo)}" title="Baixar só esta aula">${ABRIR.baixar}</button>`;
       const info = a.status === 'baixando' ? ` ${Math.floor(a.pct || 0)}%` : '';
-      html += `<tr><td class="recuo">${esc(a.titulo)}${a.motivo ? `<br><span class="selo erro">${esc(a.motivo)}</span>` : ''}</td><td class="num">${acoes}</td><td><span class="selo ${SELO[a.status][0]}">${SELO[a.status][1]}${info}</span></td></tr>`;
+      html += `<tr><td class="recuo">${esc(a.titulo)}${a.motivo ? `<br><span class="selo erro">${esc(a.motivo)}</span>` : ''}</td><td class="num">${acoes}</td><td><span class="selo ${SELO[a.status][0]}">${escolhida(a) ? 'Escolhida' : SELO[a.status][1]}${info}</span></td></tr>`;
     }
   }
   pinta($('tabela'), html || `<tr><td colspan="3">${aulas.length ? 'Tudo baixado.' : 'Nenhuma aula liberada neste curso.'}</td></tr>`);
 }
 $('tabela').onclick = e => {
-  const b = e.target.closest('.acao');
-  if (b){ post('/abrir', {indice: +b.dataset.i, tipo: b.dataset.t}).then(r => aviso(r.ok ? '' : 'Não achei o arquivo. Ele foi movido ou apagado?')).catch(x => aviso(x.message)); return; }
+  const b = e.target.closest('button'), t = b?.dataset.t, pasta = $('tabela').pasta;
+  if (['baixar', 'tirar', 'modulo'].includes(t)){
+    if (e.detail > 1) return;  // clique duplo: o segundo cairia no botão que desfaz o primeiro
+    if (t === 'tirar') cmd('/tirar_aula', {pasta, indice: +b.dataset.i});
+    else escolher(pasta, (b.dataset.aulas || b.dataset.i).split(',').map(Number));
+    return;
+  }
+  if (b){ post('/abrir', {indice: +b.dataset.i, tipo: t}).then(r => aviso(r.ok ? '' : 'Não achei o arquivo. Ele foi movido ou apagado?')).catch(x => aviso(x.message)); return; }
   const tr = e.target.closest('tr.mod');
   if (tr){ abertos.has(tr.dataset.m) ? abertos.delete(tr.dataset.m) : abertos.add(tr.dataset.m); telaCurso(); }
 };
@@ -812,13 +848,25 @@ function matrix(){
   setTimeout(() => { clearInterval(id); cv.remove(); }, 6000);
 }
 const COMANDOS = {
-  help: () => linha('comandos: ls, fila, status, rodar, pausar, turbo, clear, cowsay <texto>, matrix, versao, exit', 'cinza'),
+  help: () => linha('comandos: ls, fila, status, rodar, pausar, baixar <parte do nome da aula>, turbo, clear, cowsay <texto>, matrix, versao, exit', 'cinza'),
   ajuda: () => COMANDOS.help(),
   ls: () => cursos.forEach(c => linha(`${c.pasta}/   ${c.pasta === est.pasta_curso ? est.contagem.baixada : c.feitas}/${c.total} aulas`)),
   fila: () => est.fila.length ? est.fila.forEach((p, i) => linha(`${i + 1}. ${p}`)) : linha('fila vazia. ponha cursos pela tela Seus cursos.', 'cinza'),
   status: () => { const c = est.contagem; linha(`${c.baixada} baixadas, ${c.falta} faltam, ${c.falhou} falharam. ${est.rodando ? 'Baixando.' : 'Parado.'}`); },
   rodar: () => { linha('ok, rodando.', 'cinza'); cmd('/rodar'); },
   pausar: () => { linha('ok, pausado.', 'cinza'); cmd('/pausar'); },
+  baixar: arg => {
+    const limpa = t => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    if (!arg) return linha('diga um pedaço do nome: baixar <parte do nome da aula>', 'cinza');
+    let achei = est.aulas.flatMap((a, i) => pendente(a) && limpa(a.titulo).includes(limpa(arg)) ? [{i, titulo: a.titulo}] : []);
+    const iguais = achei.filter(a => limpa(a.titulo) === limpa(arg));
+    if (iguais.length === 1) achei = iguais;  // "aula 1" não pode esbarrar em "Aula 10"
+    if (!achei.length) return linha(`nenhuma aula pendente com "${arg}".`, 'erro');
+    if (achei.length === 1){ linha(`ok, escolhida: ${achei[0].titulo}`, 'cinza'); escolher(est.pasta_curso, [achei[0].i]); return; }
+    linha(`${achei.length} aulas pendentes com "${arg}". Digite mais do nome:`, 'cinza');
+    achei.slice(0, 5).forEach(a => linha(`  ${a.titulo}`));
+    if (achei.length > 5) linha(`  e mais ${achei.length - 5}`, 'cinza');
+  },
   turbo: () => { const liga = est.modo !== 'turbo'; linha(liga ? 'turbo ligado. segura!' : 'turbo desligado.', 'cinza'); cmd('/turbo', {ligado: liga}); },
   clear: () => { historico.length = 0; }, limpar: () => { historico.length = 0; },
   cowsay: arg => linha(VACA((arg || 'baixa aí').slice(0, 40))),
@@ -923,6 +971,9 @@ def criar_servidor(motor, porta=PORTA):
                 '/ver_curso': lambda: motor.ver_curso(corpo.get('pasta', '')),
                 '/baixar_curso': lambda: motor.baixar_curso(corpo.get('pasta', '')),
                 '/enfileirar': lambda: {'na_fila': motor.enfileirar(corpo.get('pasta', ''))},
+                '/baixar_aulas': lambda: motor.baixar_aulas(corpo.get('pasta', ''), corpo.get('aulas')),
+                '/tirar_aula': lambda: motor.tirar_aula(corpo.get('pasta', ''), corpo.get('indice')),
+                '/rodar_tudo': lambda: motor.rodar_tudo(corpo.get('pasta', '')),
                 '/tirar_da_fila': lambda: motor.tirar_da_fila(corpo.get('pasta', '')),
             }
             if self.path not in acoes:

@@ -193,6 +193,29 @@ def test_rotas_da_vitrine():
     srv.shutdown()
 
 
+def test_rotas_da_escolha_de_aulas():
+    class ComEscolha(MotorFalso):
+        def baixar_aulas(self, pasta, indices):
+            if not indices:
+                raise ValueError('Escolha ao menos uma aula.')
+            self.chamadas.append(('baixar_aulas', (pasta, indices)))
+            return {'ok': True, 'na_fila': True}
+    motor = ComEscolha()
+    srv = criar_servidor(motor, 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    porta, ext = srv.server_address[1], 'chrome-extension://abc'
+    status, corpo = pedir(porta, '/baixar_aulas', ext, b'{"pasta": "A", "aulas": [2, 0]}')
+    assert status == 200 and json.loads(corpo) == {'ok': True, 'na_fila': True}
+    assert pedir(porta, '/tirar_aula', ext, b'{"pasta": "A", "indice": 0}')[0] == 200
+    assert pedir(porta, '/rodar_tudo', ext, b'{"pasta": "A"}')[0] == 200
+    assert motor.chamadas == [('baixar_aulas', ('A', [2, 0])), ('tirar_aula', ('A', 0)), ('rodar_tudo', ('A',))]
+    status, corpo = pedir(porta, '/baixar_aulas', ext, b'{"pasta": "A"}')
+    assert status == 500 and json.loads(corpo) == {'erro': 'Escolha ao menos uma aula.'}
+    assert pedir(porta, '/baixar_aulas', 'https://site.com', b'{"pasta": "A", "aulas": [1]}')[0] == 403
+    assert len(motor.chamadas) == 3
+    srv.shutdown()
+
+
 def test_nome_antigo_sumiu():
     raiz = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     arquivos = ['painel.py', 'painel_motor.py', 'hotmark.py'] + [
@@ -217,7 +240,8 @@ def test_pagina_nova():
     assert '<title>Baixai</title>' in PAGINA and 'id="grade"' in PAGINA
     for p in ('aqua', 'y2k', 'ps2', 'colina'):
         assert f'data-p="{p}"' in PAGINA
-    for rota in ('/cursos', '/ver_curso', '/baixar_curso', '/estado', '/abrir', '/turbo', '/pasta', '/enfileirar', '/tirar_da_fila'):
+    for rota in ('/cursos', '/ver_curso', '/baixar_curso', '/estado', '/abrir', '/turbo', '/pasta', '/enfileirar', '/tirar_da_fila',
+                 '/baixar_aulas', '/tirar_aula', '/rodar_tudo'):
         assert f"'{rota}'" in PAGINA
 
 

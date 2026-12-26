@@ -257,6 +257,11 @@ def _aulas_do_curso(data, base):
             yield str(mod.get('name', f'Módulo {mi}')), pasta, titulo, lesson
 
 
+def _id_da_aula(lesson, pasta, base):
+    """O que identifica a aula entre uma abertura e outra do painel, mesmo se a lista mudar de ordem."""
+    return str(lesson.get('hash') or os.path.relpath(pasta, base))
+
+
 def _chave(caminho):
     return os.path.normcase(os.path.abspath(caminho))
 
@@ -297,6 +302,7 @@ class Motor:
         cfg.setdefault('auto', {'ativo': True, 'inicio': 0, 'fim': 7})
         cfg['modos'] = {**MODOS_PADRAO, **cfg.get('modos', {})}
         cfg.setdefault('fila', [])  # pastas dos próximos cursos, na ordem
+        cfg.setdefault('escolhidas', {})  # pasta do curso -> ids das aulas pedidas, na ordem; sem a pasta = curso todo
         cfg.setdefault('continuar', False)  # estava baixando: volta sozinho quando o painel abrir de novo
         return cfg
 
@@ -457,6 +463,8 @@ class Motor:
         return True
 
     def _montar(self, data, base):
+        if self.base and os.path.basename(base) != os.path.basename(self.base):
+            self._concluir_escolha()  # depois da troca, o que falhou no curso antigo pareceria ainda pendente
         aulas = []
         for modulo, pasta, titulo, lesson in _aulas_do_curso(data, base):
             video = _tem_video(lesson)
@@ -464,7 +472,7 @@ class Motor:
                 if video and not _video_pronto(os.path.join(pasta, f'{titulo}.mp4')):
                     _reaproveitar_nome_antigo(pasta, titulo, regra(lesson.get('title', '')))
             pronta = aula_baixada(pasta, titulo, video)
-            aulas.append({'modulo': modulo, 'titulo': titulo, 'pasta': pasta,
+            aulas.append({'id': _id_da_aula(lesson, pasta, base), 'modulo': modulo, 'titulo': titulo, 'pasta': pasta,
                           'lesson': lesson, 'video': video, 'pct': 0.0, 'motivo': '',
                           'status': 'baixada' if pronta else 'falta'})
         with self._lock:
@@ -490,7 +498,7 @@ class Motor:
         with self._lock:
             if self._eh_ativo(caminho):
                 return (self.data.get('courseName') or os.path.basename(self.base),
-                        [{'modulo': a['modulo'], 'titulo': a['titulo'], 'status': a['status']} for a in self.aulas])
+                        [{k: a[k] for k in ('id', 'modulo', 'titulo', 'status')} for a in self.aulas])
         chave = _chave(caminho)
         if chave not in self._resumos:
             with open(caminho, encoding='utf-8') as f:
@@ -499,7 +507,8 @@ class Motor:
             aulas = []
             for modulo, pasta, titulo, lesson in _aulas_do_curso(data, base):
                 pronta = aula_baixada(pasta, titulo, _tem_video(lesson))
-                aulas.append({'modulo': modulo, 'titulo': titulo, 'status': 'baixada' if pronta else 'falta'})
+                aulas.append({'id': _id_da_aula(lesson, pasta, base), 'modulo': modulo, 'titulo': titulo,
+                              'status': 'baixada' if pronta else 'falta'})
             self._resumos[chave] = (data.get('courseName') or os.path.basename(base), aulas)
         return self._resumos[chave]
 
@@ -522,6 +531,7 @@ class Motor:
                     por_modulo[a['modulo']] = (feitas + (a['status'] == 'baixada'), total + 1)
                 lista.append({'pasta': pasta, 'nome': str(nome), 'total': len(aulas), 'ativo': self._eh_ativo(caminho),
                               'feitas': sum(a['status'] == 'baixada' for a in aulas),
+                              'escolhidas': len(self._escolhidas(pasta, aulas) or []),
                               'modulos': [round(f * 100 / t) for f, t in por_modulo.values()]})
             except Exception as e:  # curso.json quebrado ou estranho fica fora, sem derrubar a vitrine
                 loga(self.raiz, 'WARN', f'Curso {pasta} fora da vitrine: {e}')
@@ -533,7 +543,10 @@ class Motor:
         self._resumos.pop(_chave(caminho), None)
         nome, aulas = self._aulas_de(caminho)
         feitas = sum(a['status'] == 'baixada' for a in aulas)
-        return {'curso': nome, 'pasta': pasta, 'aulas': aulas,
+        escolha = self._escolhidas(pasta, aulas) or []
+        return {'curso': nome, 'pasta': pasta, 'escolhidas': len(escolha),
+                'aulas': [{'modulo': a['modulo'], 'titulo': a['titulo'], 'status': a['status'], 'escolhida': i in escolha}
+                          for i, a in enumerate(aulas)],
                 'contagem': {'baixada': feitas, 'falta': len(aulas) - feitas}}
 
     @_serial
@@ -559,6 +572,110 @@ class Motor:
             data['token'] = atual
             _gravar_json(caminho, data)
 
+    # ---------- aulas escolhidas ----------
+    def _escolhidas(self, pasta, aulas):
+        """Posições das aulas escolhidas que ainda faltam, na ordem pedida. None = sem escolha (curso todo)."""
+        escolha = self.config['escolhidas'].get(pasta)
+        if escolha is None:
+            return None
+        onde = {a['id']: i for i, a in enumerate(aulas) if a['status'] in ('falta', 'baixando')}
+        return [onde[x] for x in escolha if x in onde]
+
+    def _escolhidas_do_ativo(self):
+        return self._escolhidas(os.path.basename(self.base or ''), self.aulas)
+
+    def _concluir_escolha(self):
+        """Tira da config a escolha do curso ativo que se esgotou."""
+        if self._escolhidas_do_ativo() == []:
+            del self.config['escolhidas'][os.path.basename(self.base)]
+            self._salvar_config()
+
+    def _para_escolher(self, pasta, indices):
+        """(é o ativo, pasta, aulas) do curso, conferindo as posições que vieram da página."""
+        caminho = self._curso_json(pasta)
+        self._resumos.pop(_chave(caminho), None)
+        aulas = self._aulas_de(caminho)[1]
+        if not isinstance(indices, list) or not indices:
+            raise ValueError('Escolha pelo menos uma aula.')
+        if any(type(i) is not int or not 0 <= i < len(aulas) for i in indices):
+            raise ValueError('Aula não encontrada neste curso. Atualize a página e escolha de novo.')
+        ativo = self._eh_ativo(caminho)
+        return ativo, os.path.basename(self.base) if ativo else pasta, aulas
+
+    @_serial
+    def baixar_aulas(self, pasta, indices):
+        """Baixa só estas aulas, na ordem pedida. Com o curso todo já baixando, elas passam na frente."""
+        ativo, pasta, aulas = self._para_escolher(pasta, indices)
+        novas = [i for i in dict.fromkeys(indices) if aulas[i]['status'] != 'baixada']
+        if not novas:
+            return {'ok': True, 'na_fila': False}
+        refeitas = {aulas[i]['id'] for i in novas if aulas[i]['status'] == 'falhou'}
+        atual = self.config['escolhidas'].get(pasta)
+        if ativo:
+            self._esquecer_falhas(novas)
+            if atual is None and self._por_na_rodada(novas, na_frente=True):
+                return {'ok': True, 'na_fila': False}
+        ocupado = not ativo and (self.rodando or self._retomar_apos_login)
+        if ocupado and atual is None and pasta in self.config['fila']:
+            return {'ok': True, 'na_fila': True}  # já vai baixar inteiro
+        self.config['escolhidas'][pasta] = list(dict.fromkeys(
+            [x for x in atual or [] if x not in refeitas] + [aulas[i]['id'] for i in novas]))
+        self._salvar_config()
+        if ocupado:
+            return {'ok': True, 'na_fila': self.enfileirar(pasta)}
+        if not ativo:
+            self.baixar_curso(pasta)
+        elif not self._por_na_rodada(novas):
+            self.rodar()
+        return {'ok': True, 'na_fila': False}
+
+    def _esquecer_falhas(self, indices):
+        with self._lock:
+            for a in (self.aulas[i] for i in indices):
+                if a['status'] == 'falhou':
+                    a['status'], a['motivo'] = 'falta', ''
+
+    def _por_na_rodada(self, indices, na_frente=False):
+        """Acrescenta aulas ao que está baixando, sem interromper. False se nada está baixando."""
+        with self._lock:
+            if not self.rodando or self._parar.is_set():
+                return False
+            novas = [i for i in indices if self.aulas[i]['status'] == 'falta']
+            fila = self._rodada.fila
+            self._rodada.fila = collections.deque(dict.fromkeys([*novas, *fila] if na_frente else [*fila, *novas]))
+            self._completar_trabalhadores()
+        return True
+
+    @_serial
+    def tirar_aula(self, pasta, indice):
+        """Desiste de uma aula escolhida que ainda não começou."""
+        ativo, pasta, aulas = self._para_escolher(pasta, [indice])
+        escolha, aula = self.config['escolhidas'].get(pasta, []), aulas[indice]['id']
+        with self._lock:
+            if aula not in escolha or (self.aulas if ativo else aulas)[indice]['status'] != 'falta':
+                return
+            if ativo and self.rodando:
+                self._rodada.fila = collections.deque(i for i in self._rodada.fila if i != indice)
+            self.config['escolhidas'][pasta] = [x for x in escolha if x != aula]
+        # Rodando ou à espera de login, a escolha vazia fica até o rodar(): sem ela, a retomada baixaria o curso todo
+        if self._escolhidas(pasta, aulas) == [] and not (ativo and self.config['continuar']):
+            self.tirar_da_fila(pasta)  # antes de apagar: na fila e sem escolha, baixaria inteiro
+            del self.config['escolhidas'][pasta]
+        self._salvar_config()
+
+    @_serial
+    def rodar_tudo(self, pasta):
+        """Esquece a escolha e passa a baixar o curso todo."""
+        caminho = self._curso_json(pasta)
+        ativo = self._eh_ativo(caminho)
+        nome = os.path.basename(self.base) if ativo else pasta
+        if nome in self.config['escolhidas']:
+            if ativo:
+                self.pausar()
+            del self.config['escolhidas'][nome]
+            self._salvar_config()
+        self.baixar_curso(pasta)
+
     # ---------- fila de cursos ----------
     @_serial
     def enfileirar(self, pasta):
@@ -582,9 +699,11 @@ class Motor:
     @_serial
     def _proximo_da_fila(self):
         """Curso terminou: começa o próximo da fila que ainda tenha o que baixar."""
-        if self.rodando:
+        if self.rodando or self.token_vencido:  # já começaram outro, ou outro espera o login
             return
+        self._retomar_apos_login = False  # este curso não tem mais o que retomar
         self._lembrar(False)
+        self._concluir_escolha()
         while self.config['fila'] and not self.rodando and not self.token_vencido:
             pasta = self.config['fila'][0]
             try:
@@ -652,14 +771,20 @@ class Motor:
         with self._lock:
             if not self.data or self.rodando or self.movendo:
                 return
-            if all(a['status'] != 'falta' for a in self.aulas):  # só sobraram falhas: Continuar tenta de novo
+            escolha = self._escolhidas_do_ativo()
+            if escolha is None and all(a['status'] != 'falta' for a in self.aulas):  # só sobraram falhas: Continuar tenta de novo
                 for a in self.aulas:
                     if a['status'] == 'falhou':
                         a['status'], a['motivo'] = 'falta', ''
-            fila = collections.deque(i for i, a in enumerate(self.aulas) if a['status'] == 'falta')
+            fila = collections.deque(escolha if escolha is not None else
+                                     (i for i, a in enumerate(self.aulas) if a['status'] == 'falta'))
             if not fila:
+                if self.token_vencido:  # o login novo chama de novo; encerrar a escolha agora faria ele baixar o curso todo
+                    return
                 if self.config['continuar']:  # o painel fechou (ou o login venceu) bem na emenda entre dois cursos
                     threading.Thread(target=self._proximo_da_fila, daemon=True).start()
+                else:
+                    self._concluir_escolha()
                 return
             if self._token_venceu():
                 self._login_vencido()
@@ -668,13 +793,20 @@ class Motor:
             self.token_vencido = self._retomar_apos_login = False
             self.rodando, self.modo_em_uso = True, self.modo()
             self.session = sessao_hotmart(self.data)
-            n = self.config['modos']['turbo_aulas'] if self.modo_em_uso == 'turbo' else MODOS['leve']['aulas']
             # Cada rodada tem sinal, fila e contador próprios: trabalhador antigo não mexe na rodada nova
-            rodada = self._rodada = _Rodada(fila, n, self.session, self.base)
-            self._trabalhadores = [threading.Thread(target=self._trabalhar, args=(rodada,), daemon=True) for _ in range(n)]
-        for t in self._trabalhadores:
-            t.start()
+            self._rodada, self._trabalhadores = _Rodada(fila, 0, self.session, self.base), []
+            self._completar_trabalhadores()
         self._lembrar(True)
+
+    def _completar_trabalhadores(self):
+        """Inicia os trabalhadores que faltam na rodada para o modo em uso (chamar com _lock)."""
+        n = self.config['modos']['turbo_aulas'] if self.modo_em_uso == 'turbo' else MODOS['leve']['aulas']
+        novos = [threading.Thread(target=self._trabalhar, args=(self._rodada,), daemon=True)
+                 for _ in range(n - self._rodada.ativos)]
+        self._rodada.ativos += len(novos)
+        self._trabalhadores += novos
+        for t in novos:
+            t.start()
 
     @_serial
     def parar(self):
@@ -682,6 +814,7 @@ class Motor:
         self.pausar()
         self._retomar_apos_login = False
         self._lembrar(False)
+        self._concluir_escolha()  # pausou bem quando a última escolhida terminou
 
     @_serial
     def pausar(self):
@@ -701,11 +834,9 @@ class Motor:
 
     @_serial
     def tentar_falhas(self):
-        with self._lock:
-            for a in self.aulas:
-                if a['status'] == 'falhou':
-                    a['status'], a['motivo'] = 'falta', ''
-        self.rodar()
+        falhas = [i for i, a in enumerate(self.aulas) if a['status'] == 'falhou']
+        if falhas:
+            self.baixar_aulas(os.path.basename(self.base), falhas)
 
     def _trabalhar(self, rodada):
         self._local.rodada = rodada
@@ -729,16 +860,21 @@ class Motor:
         finally:
             acabou = False
             with self._lock:
-                rodada.ativos -= 1
+                # Escolheram mais aulas depois que este trabalhador viu a fila vazia: ele continua
+                sobrou = bool(rodada.fila) and not rodada.parar.is_set()
+                rodada.ativos -= not sobrou
                 if rodada.ativos == 0 and rodada is self._rodada:
                     self.rodando = False
                     for a in self.aulas:
                         if a['status'] == 'baixando':
                             a['status'] = 'falta'
                     acabou = not rodada.parar.is_set()
-                    c = collections.Counter(a['status'] for a in self.aulas)
-            if acabou:
-                texto = f"{c['baixada']} de {len(self.aulas)} aulas baixadas"
+                    escolha = self.config['escolhidas'].get(os.path.basename(self.base))
+                    c = collections.Counter(a['status'] for a in self.aulas if escolha is None or a['id'] in escolha)
+            if sobrou:
+                self._trabalhar(rodada)
+            elif acabou:
+                texto = f"{c['baixada']} de {c.total()} aulas {'' if escolha is None else 'escolhidas '}baixadas"
                 notificar('Download concluído', texto + (f", {c['falhou']} falharam." if c['falhou'] else '.'))
                 threading.Thread(target=self._proximo_da_fila, daemon=True).start()
 
@@ -893,7 +1029,8 @@ class Motor:
             validade = validade_token((self.data or {}).get('token', ''))
             manual = self.override if self.override and datetime.now() < self.override[1] else None
             r = self._rodada
-            restantes = contagem.get('falta', 0) + contagem.get('baixando', 0)
+            escolha = self._escolhidas_do_ativo()
+            restantes = contagem['falta'] + contagem['baixando'] if escolha is None else len(escolha)
             eta = estimar_eta(time.time() - r.inicio, r.feitas, restantes) if self.rodando and r else None
             return {
                 'curso': (self.data or {}).get('courseName'),
@@ -913,6 +1050,8 @@ class Motor:
                 'modos': dict(self.config['modos']),
                 'pasta': self.raiz,
                 'movendo': self.movendo,
+                'escolhidas': len(escolha or []),
                 'aulas': [{'modulo': x['modulo'], 'titulo': x['titulo'], 'status': x['status'], 'video': x['video'],
-                           'pct': round(x['pct'], 1), 'motivo': x['motivo']} for x in self.aulas],
+                           'pct': round(x['pct'], 1), 'motivo': x['motivo'], 'escolhida': i in (escolha or [])}
+                          for i, x in enumerate(self.aulas)],
             }

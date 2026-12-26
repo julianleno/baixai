@@ -940,3 +940,446 @@ def test_reenviar_curso_que_estava_na_fila_tira_da_fila(tmp_path, monkeypatch):
     m.config['fila'] = ['B']
     m.carregar_curso(curso_nome('B', '2'))
     assert m.estado()['pasta_curso'] == 'B' and m.estado()['fila'] == []
+
+
+# ---------- aulas escolhidas ----------
+def curso_de(nome, n=4, produto='1', **extra):
+    c = curso_nome(nome, produto, **extra)
+    c['modules'][0]['lessons'] = [dict(c['modules'][0]['lessons'][0], title=f'A{i}', hash=f'h{i}') for i in range(n)]
+    return c
+
+
+def motor_que_anota(tmp_path, monkeypatch, *falham):
+    """Motor com freio que anota a ordem do que baixou. Títulos em falham dão erro."""
+    m, solta = motor_com_freio(tmp_path, monkeypatch)
+    freio, ordem, falham = m.baixar_video, [], set(falham)
+
+    def baixar(url, saida, *a):
+        ok, motivo = freio(url, saida, *a)
+        titulo = os.path.basename(saida)[:-4]
+        if ok and titulo in falham:
+            os.remove(saida)
+            return False, 'erro'
+        if ok:
+            ordem.append(titulo)
+        return ok, motivo
+    m.baixar_video = baixar
+    m.falham = falham
+    return m, solta, ordem
+
+
+def parado(m):
+    def terminou():
+        with m._controle:  # quem encerra a rodada segura a trava até acabar de gravar
+            return not m.rodando and not m.config['continuar']
+    return esperar(terminou)
+
+
+def status(m):
+    return [a['status'] for a in m.estado()['aulas']]
+
+
+def gravado(m):
+    with open(m.config_path, encoding='utf-8') as f:
+        return json.load(f)
+
+
+def test_escolhidas_baixam_na_ordem_e_o_curso_para(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('A'))
+    assert m.baixar_aulas('A', [2, 0, 2]) == {'ok': True, 'na_fila': False}
+    assert gravado(m)['escolhidas'] == {'A': ['h2', 'h0']}
+    solta.set()
+    assert parado(m)
+    assert ordem == ['A2', 'A0'] and status(m) == ['baixada', 'falta', 'baixada', 'falta']
+    assert gravado(m)['escolhidas'] == {}
+
+
+def test_escolha_invalida_e_recusada(tmp_path, monkeypatch):
+    import pytest
+    m, _, _ = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('A'))
+    for ruim in (None, [], 0, 'abc', [True], ['0'], [-1], [4], [0, 1.0], {0: 1}):
+        with pytest.raises(ValueError, match='[Aa]ula'):
+            m.baixar_aulas('A', ruim)
+    with pytest.raises(ValueError):
+        m.baixar_aulas('nao-existe', [0])
+    for ruim in (None, True, 4, '0'):
+        with pytest.raises(ValueError, match='[Aa]ula'):
+            m.tirar_aula('A', ruim)
+    assert not m.rodando and m.config['escolhidas'] == {}
+
+
+def test_escolher_aula_ja_baixada_nao_inicia_nada(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('A'))
+    solta.set()
+    m.baixar_aulas('A', [0])
+    assert parado(m)
+    assert m.baixar_aulas('A', [0]) == {'ok': True, 'na_fila': False}
+    assert not m.rodando and m.config['escolhidas'] == {}
+    m.baixar_aulas('A', [0, 1])
+    assert parado(m) and ordem == ['A0', 'A1']
+
+
+def test_escolher_durante_a_escolha_acrescenta_sem_interromper(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('A'))
+    m.baixar_aulas('A', [3])
+    assert esperar(lambda: status(m)[3] == 'baixando')
+    rodada = m._rodada
+    m.baixar_aulas('A', [1])
+    m.baixar_aulas('A', [0, 1, 3])
+    assert m._rodada is rodada and not rodada.parar.is_set() and status(m)[3] == 'baixando'
+    assert gravado(m)['escolhidas'] == {'A': ['h3', 'h1', 'h0']}
+    solta.set()
+    assert parado(m) and ordem == ['A3', 'A1', 'A0'] and status(m)[2] == 'falta'
+
+
+def test_escolher_no_turbo_completa_os_trabalhadores(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.definir_turbo(True)
+    m.carregar_curso(curso_de('A', 6))
+    m.baixar_aulas('A', [0])
+    assert esperar(lambda: m._rodada.ativos == 1 and status(m)[0] == 'baixando')
+    m.baixar_aulas('A', [1, 2, 3])
+    assert esperar(lambda: m.estado()['contagem']['baixando'] == 3)
+    assert m._rodada.ativos == 3
+    solta.set()
+    assert parado(m) and sorted(ordem) == ['A0', 'A1', 'A2', 'A3']
+
+
+def test_escolher_com_o_curso_todo_baixando_passa_na_frente(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('A', 5))
+    m.rodar()
+    assert esperar(lambda: status(m)[0] == 'baixando')
+    m.baixar_aulas('A', [4, 0, 3])
+    assert m.config['escolhidas'] == {} and m.estado()['escolhidas'] == 0
+    m.tirar_aula('A', 2)  # não há escolha: a aula continua no curso todo
+    solta.set()
+    assert parado(m) and ordem == ['A0', 'A4', 'A3', 'A1', 'A2']
+
+
+def test_escolher_de_outro_curso_entra_na_fila_so_com_a_escolha(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('B', produto='2'))
+    m.carregar_curso(curso_de('A', 1))
+    m.rodar()
+    assert m.baixar_aulas('B', [3, 1]) == {'ok': True, 'na_fila': True}
+    assert m.baixar_aulas('B', [2])['na_fila'] and m.config['fila'] == ['B']
+    assert m.estado()['pasta_curso'] == 'A' and m.rodando
+    solta.set()
+    assert esperar(lambda: m.estado()['pasta_curso'] == 'B') and parado(m)
+    assert ordem == ['A0', 'A3', 'A1', 'A2'] and status(m)[0] == 'falta'
+    assert m.config['escolhidas'] == {} and m.config['fila'] == []
+
+
+def test_escolher_de_curso_inteiro_na_fila_nao_o_reduz(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('B', produto='2'))
+    m.carregar_curso(curso_de('A', 1))
+    m.rodar()
+    m.enfileirar('B')
+    assert m.baixar_aulas('B', [3]) == {'ok': True, 'na_fila': True}
+    assert m.config['escolhidas'] == {}
+    solta.set()
+    assert esperar(lambda: m.estado()['pasta_curso'] == 'B') and parado(m)
+    assert m.estado()['contagem']['baixada'] == 4
+
+
+def test_escolher_de_outro_curso_com_o_ativo_parado_troca(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('B', produto='2'))
+    m.carregar_curso(curso_de('A'))
+    solta.set()
+    assert m.baixar_aulas('B', [1]) == {'ok': True, 'na_fila': False}
+    assert parado(m) and m.estado()['pasta_curso'] == 'B' and ordem == ['A1']
+
+
+def test_escolher_de_outro_curso_esperando_login_entra_na_fila(tmp_path, monkeypatch):
+    monkeypatch.setattr(painel_motor, 'notificar', lambda *a: None)
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('B', produto='2'))
+    m.carregar_curso(curso_de('A', 1, token=token(time.time() - 10)))
+    m.rodar()
+    assert m.token_vencido
+    assert m.baixar_aulas('B', [2]) == {'ok': True, 'na_fila': True}
+    assert m.estado()['pasta_curso'] == 'A'
+    solta.set()
+    m.atualizar_login(token(time.time() + 3600))
+    assert esperar(lambda: m.estado()['pasta_curso'] == 'B') and parado(m)
+    assert ordem == ['A0', 'A2']
+
+
+def test_pausar_e_continuar_volta_so_para_a_escolha(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('A'))
+    m.baixar_aulas('A', [2])
+    m.parar()
+    assert gravado(m)['escolhidas'] == {'A': ['h2']}
+    m.baixar_aulas('A', [1])  # soma à pendente
+    m.parar()
+    solta.set()
+    m.rodar()
+    assert parado(m) and ordem == ['A2', 'A1']
+
+
+def test_escolha_sobrevive_a_reabrir_o_painel(tmp_path, monkeypatch):
+    m, _, _ = motor_que_anota(tmp_path, monkeypatch)
+    c = curso_de('A')
+    del c['modules'][0]['lessons'][1]['hash']  # sem hash, a aula é reconhecida pela pasta
+    m.carregar_curso(c)
+    m.baixar_aulas('A', [3, 1])
+    m.pausar()  # o computador desligou: continuar segue True
+    novo, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    assert novo.carregar_ultimo() and novo.config['continuar']
+    assert [a['escolhida'] for a in novo.estado()['aulas']] == [False, True, False, True]
+    solta.set()
+    novo.rodar()
+    assert parado(novo) and ordem == ['A3', 'A1']
+
+
+def test_trocar_o_turbo_no_meio_mantem_a_escolha(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('A'))
+    m.baixar_aulas('A', [3, 1])
+    m.definir_turbo(True)
+    m.definir_modos(2, 1024)
+    assert m.rodando and m.estado()['escolhidas'] == 2
+    m.definir_turbo(False)
+    solta.set()
+    assert parado(m) and ordem == ['A3', 'A1']
+
+
+def test_login_renovado_retoma_so_a_escolha(tmp_path, monkeypatch):
+    monkeypatch.setattr(painel_motor, 'notificar', lambda *a: None)
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('A', token=token(time.time() - 10)))
+    m.baixar_aulas('A', [2])
+    assert m.token_vencido and not m.rodando
+    solta.set()
+    m.atualizar_login(token(time.time() + 3600))
+    assert parado(m) and ordem == ['A2']
+
+
+def test_reenviar_o_curso_mantem_a_escolha(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('A'))
+    m.baixar_aulas('A', [2])
+    m.carregar_curso(curso_de('A'))
+    solta.set()
+    assert parado(m) and ordem == ['A2']
+
+
+def test_trocar_de_curso_e_voltar_mantem_a_escolha(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('B', 1, produto='2'))
+    m.carregar_curso(curso_de('A'))
+    m.baixar_aulas('A', [2])
+    solta.set()
+    m.baixar_curso('B')
+    assert parado(m)
+    ordem.clear()
+    m.baixar_curso('A')
+    assert parado(m) and ordem in (['A2'], [])  # [] se a aula terminou bem na troca
+    assert status(m) == ['falta', 'falta', 'baixada', 'falta'] and m.config['escolhidas'] == {}
+
+
+def test_escolha_esgotada_nao_vira_curso_todo_e_a_fila_segue(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    solta.set()
+    m.carregar_curso(curso_de('B', 1, produto='2'))
+    m.carregar_curso(curso_de('A'))
+    m.baixar_aulas('A', [0])
+    assert parado(m)
+    # trocaram o Turbo (ou o computador desligou) no instante em que a última escolhida terminou
+    m.config.update(escolhidas={'A': ['h0', 'sumiu-do-curso']}, continuar=True, fila=['B'])
+    m.rodar()
+    assert esperar(lambda: m.estado()['pasta_curso'] == 'B') and parado(m)
+    assert m.config['escolhidas'] == {} and m.ver_curso('A')['contagem'] == {'baixada': 1, 'falta': 3}
+
+
+def test_pausar_na_ultima_escolhida_encerra_a_escolha(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    solta.set()
+    m.carregar_curso(curso_de('A'))
+    m.baixar_aulas('A', [0])
+    assert parado(m)
+    m.config.update(escolhidas={'A': ['h0']}, continuar=True)  # pausaram antes de o trabalhador sair
+    m.parar()
+    assert gravado(m)['escolhidas'] == {}
+    m.rodar()  # agora é a pessoa pedindo o curso todo
+    assert parado(m) and m.estado()['contagem']['baixada'] == 4
+
+
+def test_escolhida_que_falha_sai_da_escolha(tmp_path, monkeypatch):
+    avisos = []
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch, 'A1')
+    monkeypatch.setattr(painel_motor, 'notificar', lambda titulo, texto: avisos.append(texto))
+    m.carregar_curso(curso_de('A'))
+    m.baixar_aulas('A', [1, 2])
+    solta.set()
+    assert parado(m)
+    assert status(m) == ['falta', 'falhou', 'baixada', 'falta'] and gravado(m)['escolhidas'] == {}
+    assert avisos == ['1 de 2 aulas escolhidas baixadas, 1 falharam.']
+
+
+def test_aula_escolhida_quando_o_ultimo_trabalhador_sai_nao_e_esquecida(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('A'))
+    m.baixar_aulas('A', [0])
+    assert esperar(lambda: status(m)[0] == 'baixando')
+
+    class FilaQueEnche(painel_motor.collections.deque):
+        def __bool__(self):  # o trabalhador viu a fila vazia; a aula chega antes de ele sair
+            clique = threading.Thread(target=m.baixar_aulas, args=('A', [2]))
+            clique.start(); clique.join(5)
+            return False
+    m._rodada.fila = FilaQueEnche()
+    solta.set()
+    assert parado(m) and ordem == ['A0', 'A2'] and m.config['escolhidas'] == {}
+
+
+def test_tirar_aula_que_espera(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('A'))
+    m.baixar_aulas('A', [0, 1, 2])
+    assert esperar(lambda: status(m)[0] == 'baixando')
+    m.tirar_aula('A', 1)
+    m.tirar_aula('A', 0)  # já está baixando: fica
+    m.tirar_aula('A', 3)  # nunca foi escolhida
+    assert gravado(m)['escolhidas'] == {'A': ['h0', 'h2']}
+    solta.set()
+    assert parado(m) and ordem == ['A0', 'A2']
+
+
+def test_tirar_a_ultima_aula_de_curso_na_fila_tira_o_curso(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('B', produto='2'))
+    m.carregar_curso(curso_de('A', 1))
+    m.rodar()
+    m.baixar_aulas('B', [1, 2])
+    m.tirar_aula('B', 1)
+    assert m.config['fila'] == ['B'] and m.config['escolhidas'] == {'B': ['h2']}
+    m.tirar_aula('B', 2)
+    assert gravado(m)['fila'] == [] and gravado(m)['escolhidas'] == {}
+    solta.set()
+    assert parado(m) and ordem == ['A0'] and m.estado()['pasta_curso'] == 'A'
+
+
+def test_tirar_a_ultima_com_o_curso_parado_apaga_a_escolha(tmp_path, monkeypatch):
+    m, _, _ = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('A'))
+    m.baixar_aulas('A', [1])
+    m.parar()
+    m.tirar_aula('A', 1)
+    assert gravado(m)['escolhidas'] == {}
+
+
+def test_tirar_a_ultima_esperando_login_nao_vira_curso_todo(tmp_path, monkeypatch):
+    monkeypatch.setattr(painel_motor, 'notificar', lambda *a: None)
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    solta.set()
+    m.carregar_curso(curso_de('B', 1, produto='2'))
+    m.carregar_curso(curso_de('A', token=token(time.time() - 10)))
+    m.baixar_aulas('A', [1])
+    m.enfileirar('B')
+    m.tirar_aula('A', 1)
+    m.rodar()  # Continuar com o login ainda vencido não muda nada
+    m.atualizar_login(token(time.time() + 3600))
+    assert esperar(lambda: m.estado()['pasta_curso'] == 'B') and parado(m)
+    assert m.config['escolhidas'] == {} and m.ver_curso('A')['contagem']['baixada'] == 0
+
+
+def test_reenviar_curso_sem_mais_escolhidas_nao_baixa_tudo(tmp_path, monkeypatch):
+    monkeypatch.setattr(painel_motor, 'notificar', lambda *a: None)
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    solta.set()
+    m.carregar_curso(curso_de('A', token=token(time.time() - 10)))
+    m.baixar_aulas('A', [1])
+    m.tirar_aula('A', 1)
+    m.carregar_curso(curso_de('A'))  # a extensão mandou o curso de novo, já com login novo
+    assert parado(m) and m.config['escolhidas'] == {}
+    m.atualizar_login(token(time.time() + 9999))
+    assert not m.rodando and ordem == []
+
+
+def test_rodar_tudo_apaga_a_escolha(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('A'))
+    m.baixar_aulas('A', [2])
+    m.rodar_tudo('A')
+    assert m.rodando and gravado(m)['escolhidas'] == {}
+    rodada = m._rodada
+    m.rodar_tudo('A')  # já está baixando tudo: não interrompe
+    assert m._rodada is rodada and not rodada.parar.is_set()
+    solta.set()
+    assert parado(m) and m.estado()['contagem']['baixada'] == 4
+
+
+def test_rodar_tudo_de_curso_na_fila_com_escolha(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('B', produto='2'))
+    m.carregar_curso(curso_de('A', 1))
+    m.rodar()
+    m.baixar_aulas('B', [2])
+    solta.set()
+    m.rodar_tudo('B')
+    assert parado(m) and m.estado()['pasta_curso'] == 'B' and m.estado()['contagem']['baixada'] == 4
+    assert m.config['fila'] == [] and m.config['escolhidas'] == {}
+
+
+def test_tentar_falhas_parado_refaz_so_as_falhas(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch, 'A1')
+    m.carregar_curso(curso_de('A'))
+    solta.set()
+    m.baixar_aulas('A', [1])
+    assert parado(m) and status(m)[1] == 'falhou'
+    m.falham.clear()
+    m.tentar_falhas()
+    assert parado(m) and ordem == ['A1'] and m.estado()['contagem']['falta'] == 3
+    m.tentar_falhas()  # sem falhas, não faz nada
+    assert not m.rodando
+
+
+def test_tentar_falhas_com_o_curso_baixando_volta_para_a_rodada(tmp_path, monkeypatch):
+    m, solta, ordem = motor_que_anota(tmp_path, monkeypatch, 'A0')
+    freio, segura = m.baixar_video, threading.Event()
+
+    def baixar(url, saida, *a):
+        if 'A1' in saida:
+            segura.wait(5)
+        return freio(url, saida, *a)
+    m.baixar_video = baixar
+    solta.set()
+    m.carregar_curso(curso_de('A'))
+    m.rodar()
+    assert esperar(lambda: status(m)[:2] == ['falhou', 'baixando'])
+    m.falham.clear()
+    m.tentar_falhas()
+    assert status(m)[0] == 'falta' and m.config['escolhidas'] == {}
+    segura.set()
+    assert parado(m) and ordem == ['A1', 'A0', 'A2', 'A3']
+
+
+def test_estado_e_ver_curso_mostram_a_escolha(tmp_path, monkeypatch):
+    m, solta, _ = motor_que_anota(tmp_path, monkeypatch)
+    m.carregar_curso(curso_de('B', produto='2'))
+    m.carregar_curso(curso_de('A'))
+    m.baixar_aulas('A', [2, 0])
+    m.baixar_aulas('B', [1])
+    e, v = m.estado(), m.ver_curso('B')
+    assert e['escolhidas'] == 2 and [a['escolhida'] for a in e['aulas']] == [True, False, True, False]
+    assert v['escolhidas'] == 1 and [a['escolhida'] for a in v['aulas']] == [False, True, False, False]
+    assert m.ver_curso('A')['escolhidas'] == 2
+    m._rodada.feitas, m._rodada.inicio = 2, time.time() - 20  # 10 s por aula: o prazo conta só a escolha
+    assert m.estado()['eta_segundos'] == 20
+
+
+def test_vitrine_conta_as_escolhidas_de_curso_que_nao_e_o_ativo(tmp_path, monkeypatch):
+    m = novo_motor(tmp_path, monkeypatch, lambda *a: (True, 'OK'))
+    m.carregar_curso(curso_nome('B', '2'))
+    m.carregar_curso(curso_nome('A'))
+    m.config['escolhidas']['B'] = [m._aulas_de(m._curso_json('B'))[1][1]['id']]
+    assert {c['pasta']: c['escolhidas'] for c in m.cursos()} == {'A': 0, 'B': 1}

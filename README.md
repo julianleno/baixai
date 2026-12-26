@@ -22,6 +22,7 @@ Fork de [markssants/Baixador-de-Curso-Hotmart](https://github.com/markssants/Bai
 
 - **Curso em 1 clique:** com uma aula aberta, a extensão manda o curso e o painel monta a grade inteira pela API da Hotmart em segundos.
 - **Vitrine "Seus cursos":** o painel abre mostrando todos os cursos da pasta de download, com o progresso de cada um. Um curso baixa por vez.
+- **Você escolhe o que baixar:** uma aula, um módulo ou o curso todo. Aulas escolhidas baixam na ordem dos cliques, e o download para nelas.
 - **Fila de cursos:** ponha outros cursos na fila; cada um começa quando o anterior termina. Um curso enviado pela extensão durante um download entra na fila sozinho.
 - **Feito para passar a noite:** se a internet cai, o painel espera e continua; se o computador reinicia, o download volta quando o painel abre; e o Windows não suspende enquanto há aula baixando (a tela apaga normalmente).
 - **Painel com cara de desktop retrô:** janelas do Mac OS 9, visor LCD, terminal de Linux e 4 papéis de parede anos 2000 (Aqua, Y2K, PS2 e Colina). Rodar, Pausar e Continuar: você para hoje e continua amanhã do ponto onde parou, inclusive no meio de um vídeo.
@@ -97,6 +98,9 @@ nada perceptível. Se você o desativou nos aplicativos de inicialização do Wi
 - **Pausar:** para na hora; o vídeo em andamento continua do mesmo ponto quando você rodar de novo.
 - **Interruptor Turbo:** liga ou desliga o modo Turbo. Com o horário automático ligado, a escolha manual vale até a próxima virada; sem ele, até você mudar.
 - **Ligar Turbo sozinho das __h às __h:** horário automático do Turbo ("das 0h às 0h" = o dia todo).
+- **Baixar só esta aula:** abra o curso, clique no módulo e depois na seta ao lado da aula. Com o curso todo baixando, a aula passa na frente; com outro curso baixando, ela entra na fila. No terminal do painel, `baixar` e um pedaço do nome fazem o mesmo.
+- **Baixar só este módulo:** fica no topo do módulo aberto.
+- **Baixar o curso todo:** aparece quando há aulas escolhidas, para voltar a baixar tudo em sequência.
 - **Pôr na fila / Tirar da fila:** ao pedir outro curso com um baixando, você escolhe entre a fila e baixar agora. No terminal do painel, `fila` mostra a ordem.
 - **Tentar falhas de novo:** aparece quando alguma aula falhou; o motivo fica ao lado da aula.
 - **Ajustes:** aulas ao mesmo tempo no Turbo, limite de banda do Leve e a **pasta de download** (botão **Escolher pasta**; marque **Levar junto o que já baixou** para não baixar de novo).
